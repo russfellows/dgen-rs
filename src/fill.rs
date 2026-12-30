@@ -460,16 +460,16 @@ mod tests {
         let mut references: Vec<_> = (0..LANES)
             .map(|lane| {
                 let mut state = [0u8; 32];
-                for (word, to) in state.chunks_exact_mut(8).enumerate() {
+                for (word, to) in state.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                     to.copy_from_slice(&streams.0[word].0[lane].to_le_bytes());
                 }
                 rand_xoshiro::Xoshiro256PlusPlus::from_seed(state)
             })
             .collect();
         let bytes = made(STEP * 1000, 7);
-        for (at, eight) in bytes.chunks_exact(8).enumerate() {
+        for (at, eight) in bytes.as_chunks::<8>().0.iter().enumerate() {
             let expected = references[at % LANES].next_u64();
-            assert_eq!(u64::from_le_bytes(eight.try_into().unwrap()), expected);
+            assert_eq!(u64::from_le_bytes(*eight), expected);
         }
     }
 
@@ -493,8 +493,8 @@ mod tests {
         for spread in [1, SPLITMIX_INCREMENT, SPLITMIX_INCREMENT.wrapping_neg(), 4] {
             let mut seen = HashSet::new();
             for n in 0..64u64 {
-                for eight in made(256 << 10, n.wrapping_mul(spread)).chunks_exact(8) {
-                    let number = u64::from_le_bytes(eight.try_into().unwrap());
+                for eight in made(256 << 10, n.wrapping_mul(spread)).as_chunks::<8>().0 {
+                    let number = u64::from_le_bytes(*eight);
                     assert!(seen.insert(number), "seeds {spread:#x} apart, buffer {n}");
                 }
             }
@@ -506,8 +506,8 @@ mod tests {
     fn no_bit_is_biased() {
         let mut set = [0u32; 64];
         let numbers = made(32 << 20, 11);
-        for eight in numbers.chunks_exact(8) {
-            let n = u64::from_le_bytes(eight.try_into().unwrap());
+        for eight in numbers.as_chunks::<8>().0 {
+            let n = u64::from_le_bytes(*eight);
             for (bit, count) in set.iter_mut().enumerate() {
                 *count += (n >> bit & 1) as u32;
             }

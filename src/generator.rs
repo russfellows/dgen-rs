@@ -881,13 +881,13 @@ pub fn normalize_rows_f32(buf: &mut [u8], dim: usize, max_threads: Option<usize>
 
     let run = |row: &mut [u8]| {
         let mut sum_sq = 0f32;
-        for quad in row.chunks_exact(4) {
+        for quad in row.as_chunks::<4>().0 {
             let v = f32::from_ne_bytes([quad[0], quad[1], quad[2], quad[3]]);
             sum_sq += v * v;
         }
         if sum_sq > 0.0 {
             let norm = sum_sq.sqrt();
-            for quad in row.chunks_exact_mut(4) {
+            for quad in row.as_chunks_mut::<4>().0 {
                 let v = f32::from_ne_bytes([quad[0], quad[1], quad[2], quad[3]]);
                 let normalized = v / norm;
                 quad.copy_from_slice(&normalized.to_ne_bytes());

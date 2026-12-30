@@ -285,7 +285,7 @@ mod tests {
                 let window = pool.next_slice(size);
                 assert_eq!(window.len(), size);
                 assert_eq!(window.as_ptr() as usize % WINDOW_ALIGN, 0, "{size} bytes");
-                for page in window.chunks_exact(WINDOW_ALIGN) {
+                for page in window.as_chunks::<WINDOW_ALIGN>().0 {
                     assert!(seen.insert(page[..16].to_vec()), "{size} bytes");
                 }
             }

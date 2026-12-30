@@ -453,6 +453,38 @@ for the complete multi-process implementation.
 Total speed of 1 to 64 processes that each overwrite a buffer of their own with `fill_chunk()`, with default settings. Averages of
 three runs, incompressible data.
 
+**Which call size is faster? (v0.4.0)** Few processes gain from large calls, many from small ones. The faster one is in bold.
+
+Large server (576 CPUs): large calls up to 16 processes, small calls from 32.
+
+| Processes | 64 MiB calls | 4 MiB calls |
+|:---:|:---:|:---:|
+| 1 | **177 GB/s**, 32 CPUs | 44 GB/s, 1 CPU |
+| 2 | **225 GB/s**, 30 CPUs | 89 GB/s, 2 CPUs |
+| 4 | **438 GB/s**, 28 CPUs | 178 GB/s, 4 CPUs |
+| 8 | **549 GB/s**, 29 CPUs | 355 GB/s, 8 CPUs |
+| 16 | **762 GB/s**, 30 CPUs | 710 GB/s, 16 CPUs |
+| 32 | 812 GB/s, 60 CPUs | **1,417 GB/s**, 32 CPUs |
+| 64 | 791 GB/s, 120 CPUs | **2,813 GB/s**, 64 CPUs |
+
+Smaller server (96 CPUs): large calls up to 2 processes, small calls from 4.
+
+| Processes | 64 MiB calls | 4 MiB calls |
+|:---:|:---:|:---:|
+| 1 | **101 GB/s**, 27 CPUs | 25 GB/s, 1 CPU |
+| 2 | **88 GB/s**, 26 CPUs | 50 GB/s, 2 CPUs |
+| 4 | 72 GB/s, 29 CPUs | **99 GB/s**, 4 CPUs |
+| 8 | 84 GB/s, 30 CPUs | **196 GB/s**, 8 CPUs |
+| 16 | 84 GB/s, 31 CPUs | **394 GB/s**, 16 CPUs |
+| 32 | 83 GB/s, 60 CPUs | **484 GB/s**, 32 CPUs |
+| 64 | 90 GB/s, 94 CPUs | **113 GB/s**, 64 CPUs |
+
+A large call uses several threads, so one process alone gets more. But its data goes to memory, whose speed all processes share. The data
+of small calls stays in the caches, and each process adds the full speed of its CPU, until the caches are full. Small calls also need
+fewer CPUs for the same speed.
+
+The same measurements, compared with v0.3.0:
+
 **Large server: 2 sockets, 288 cores / 576 CPUs, 768 MiB of L3 cache**
 
 Calls of 64 MiB (the library's own threads, shared by all processes):

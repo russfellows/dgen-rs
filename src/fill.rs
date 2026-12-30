@@ -32,7 +32,7 @@ const SCRAMBLE_2: u64 = 0xC4CE_B9FE_1A85_EC53;
 #[derive(Clone, Copy)]
 struct Words([u64; LANES]);
 
-fn scramble(seed: u64) -> u64 {
+pub(crate) fn scramble(seed: u64) -> u64 {
     // The increment first, or seed 0 would stay 0.
     let mut z = seed.wrapping_add(SPLITMIX_INCREMENT);
     z = (z ^ (z >> 33)).wrapping_mul(SCRAMBLE_1);

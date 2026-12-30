@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::constants::*;
-use crate::fill::{as_uninit, fill_uninit};
+use crate::fill::{as_uninit, fill_uninit, scramble};
 use std::mem::MaybeUninit;
 
 #[cfg(feature = "numa")]
@@ -451,15 +451,30 @@ pub fn generate_data(config: GeneratorConfig) -> DataBuffer {
     let call_entropy = config.seed.unwrap_or_else(generate_call_entropy);
 
     // Allocate buffer (NUMA-aware if numa_node is specified).
-    // For sub-block objects, total_size = size (the actual object size, not a full 1 MiB block).
-    // For multi-block objects, total_size = nblocks * block_size (same as before).
-    let total_size = nblocks * effective_block_size;
+    // The last block is as short as the object needs.
+    let total_size = size;
     tracing::debug!(
         "Allocating {} bytes ({} blocks of {} B each)",
         total_size,
         nblocks,
         effective_block_size
     );
+
+    let block = |(i, chunk): (usize, &mut [MaybeUninit<u8>])| {
+        let (ub, len) = (i % unique_blocks, chunk.len());
+        let zeros = zeros_in(copy_lens[ub], effective_block_size, len);
+        fill_block_piece(chunk, len, 0, ub, zeros, call_entropy);
+    };
+
+    // Little data, for no node in particular: the calling thread does it, with or without NUMA support. It is done sooner
+    // than a pool could be started.
+    if config.numa_node.is_none()
+        && (total_size < PARALLEL_MIN_BYTES || config.max_threads == Some(1))
+    {
+        let mut data = fresh_blocks(total_size, effective_block_size, false, block);
+        data.truncate(requested_size);
+        return DataBuffer::Uma(data);
+    }
 
     // CRITICAL: UMA fast path - always use Vec<u8> when numa_node is None
     // This preserves 43-50 GB/s performance on UMA systems
@@ -655,37 +670,18 @@ pub fn generate_data(config: GeneratorConfig) -> DataBuffer {
             .par_chunks_mut(effective_block_size)
             .enumerate()
             .for_each(|(i, chunk)| {
-                let ub = i % unique_blocks;
-                let copy_len = copy_lens[ub].min(chunk.len());
-                fill_block(chunk, ub, copy_len, call_entropy);
+                block((i, as_uninit(chunk)));
             });
     });
 
-    // Without NUMA support: straight into fresh memory that is not zeroed first. The calling thread does it alone unless
-    // there is enough to do for several (see PARALLEL_MIN_BYTES); then the global Rayon pool helps.
+    // Without NUMA support: straight into fresh memory that is not zeroed first.
     #[cfg(not(all(feature = "numa", feature = "thread-pinning")))]
-    let mut data_buffer = {
-        let mut fresh = Vec::<u8>::with_capacity(total_size);
-        let block = |(i, chunk): (usize, &mut [MaybeUninit<u8>])| {
-            let (ub, len) = (i % unique_blocks, chunk.len());
-            fill_block_piece(chunk, len, 0, ub, copy_lens[ub].min(len), call_entropy);
-        };
-        let space = &mut fresh.spare_capacity_mut()[..total_size];
-        if num_threads > 1 && total_size >= PARALLEL_MIN_BYTES {
-            space
-                .par_chunks_mut(effective_block_size)
-                .enumerate()
-                .for_each(block);
-        } else {
-            space
-                .chunks_mut(effective_block_size)
-                .enumerate()
-                .for_each(block);
-        }
-        // SAFETY: the chunks cover all `total_size` bytes, and every byte of a chunk was written.
-        unsafe { fresh.set_len(total_size) };
-        DataBuffer::Uma(fresh)
-    };
+    let mut data_buffer = DataBuffer::Uma(fresh_blocks(
+        total_size,
+        effective_block_size,
+        num_threads > 1 && total_size >= PARALLEL_MIN_BYTES,
+        block,
+    ));
 
     tracing::debug!(
         "Parallel generation complete, truncating to {} bytes (requested {})",
@@ -701,14 +697,40 @@ pub fn generate_data(config: GeneratorConfig) -> DataBuffer {
     data_buffer
 }
 
+/// `total` bytes of fresh memory, not zeroed first, that `block` writes in blocks of `block_size` (the last may be shorter): on
+/// the calling thread, or on the global Rayon pool if `parallel`. `block` must write every byte it is given.
+fn fresh_blocks(
+    total: usize,
+    block_size: usize,
+    parallel: bool,
+    block: impl Fn((usize, &mut [MaybeUninit<u8>])) + Send + Sync,
+) -> Vec<u8> {
+    let mut fresh = Vec::<u8>::with_capacity(total);
+    let space = &mut fresh.spare_capacity_mut()[..total];
+    if parallel {
+        space.par_chunks_mut(block_size).enumerate().for_each(block);
+    } else {
+        space.chunks_mut(block_size).enumerate().for_each(block);
+    }
+    // SAFETY: the blocks cover all `total` bytes, and every byte of a block was written.
+    unsafe { fresh.set_len(total) };
+    fresh
+}
+
+/// The zeros of a block of `len` bytes, if one of `whole` bytes has `zeros`: the last block of an object may be shorter than the
+/// others, and has the same share of zeros.
+fn zeros_in(zeros: usize, whole: usize, len: usize) -> usize {
+    (zeros as u128 * len as u128 / whole.max(1) as u128) as usize
+}
+
 /// Write one piece of a block: its bytes `offset..offset + out.len()`.
 ///
 /// The block is `block_len` bytes long. Its first `block_len - copy_len` bytes are random, the last `copy_len` are zeros,
 /// which compress away. The bytes depend on the block's place, never on how the block is cut into pieces, and they are
 /// written straight into `out`: there is no temporary block.
 ///
-/// `ub` is the number of the unique block, and with `seed_base` its seed: blocks with the same number are identical
-/// (deduplication).
+/// `ub` is the number of the unique block: blocks with the same number and `seed_base` are identical (deduplication). The seed
+/// of the block is the scrambled `seed_base` plus `ub`, so objects with neighbouring seeds have no block in common.
 fn fill_block_piece(
     out: &mut [MaybeUninit<u8>],
     block_len: usize,
@@ -722,7 +744,11 @@ fn fill_block_piece(
     let random = random_end.saturating_sub(offset).min(out.len());
     let (random_part, zeros) = out.split_at_mut(random);
     if !random_part.is_empty() {
-        fill_uninit(random_part, seed_base.wrapping_add(ub as u64), offset);
+        fill_uninit(
+            random_part,
+            scramble(seed_base).wrapping_add(ub as u64),
+            offset,
+        );
     }
     zeros.fill(MaybeUninit::new(0));
 }
@@ -1440,16 +1466,20 @@ impl DataGenerator {
         // with the same `ub` within an epoch are identical (deduplication).
         let ub =
             (at / self.block_size).saturating_sub(self.seed_epoch_start_block) % self.unique_blocks;
-        // An object smaller than a block is one block of its own size, so that its compression ratio is what was asked.
-        let block_len = self.block_size.min(self.total_size);
-        let copy_len = self.copy_lens[ub].min(block_len);
         let offset = at % self.block_size;
-        fill_block_piece(out, block_len, offset, ub, copy_len, self.call_entropy);
+        // The last block, or the only one, may be shorter. It has the same share of zeros as the others, so that the
+        // compression ratio is what was asked.
+        let whole = self.block_size.min(self.total_size);
+        let block_len = self.block_size.min(self.total_size - (at - offset));
+        let zeros = zeros_in(self.copy_lens[ub], whole, block_len);
+        fill_block_piece(out, block_len, offset, ub, zeros, self.call_entropy);
     }
 
     /// Reset generator to start
     pub fn reset(&mut self) {
         self.current_pos = 0;
+        // Left where set_seed() put it, it would make all blocks before it the same.
+        self.seed_epoch_start_block = 0;
     }
 
     /// Get current position

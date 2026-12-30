@@ -6,10 +6,15 @@
 //! cut into calls, nor on the number of threads (issue #11).
 
 use dgen_data::constants::PARALLEL_MIN_BYTES;
-use dgen_data::{DataGenerator, GeneratorConfig, NumaMode, BLOCK_SIZE};
+use dgen_data::{generate_data, DataGenerator, GeneratorConfig, NumaMode, BLOCK_SIZE};
+use std::collections::HashSet;
 
 fn generator(size: usize, threads: usize, dedup: usize, compress: usize) -> DataGenerator {
-    DataGenerator::new(GeneratorConfig {
+    DataGenerator::new(config(size, threads, dedup, compress))
+}
+
+fn config(size: usize, threads: usize, dedup: usize, compress: usize) -> GeneratorConfig {
+    GeneratorConfig {
         size,
         dedup_factor: dedup,
         compress_factor: compress,
@@ -18,7 +23,7 @@ fn generator(size: usize, threads: usize, dedup: usize, compress: usize) -> Data
         numa_node: None,
         block_size: None,
         seed: Some(7),
-    })
+    }
 }
 
 /// The stream, asked for in calls of these sizes in turn, each into a buffer that held `before`.
@@ -83,7 +88,14 @@ fn a_call_that_starts_partway_through_a_block_writes_every_byte() {
 /// The share of zeros is what the compression ratio asks for, for an object that fits in a block and for one that does not.
 #[test]
 fn the_compressible_share_is_as_asked() {
-    for size in [10_000, BLOCK_SIZE, 8 * BLOCK_SIZE] {
+    let half = BLOCK_SIZE / 2;
+    for size in [
+        10_000,
+        BLOCK_SIZE,
+        BLOCK_SIZE + half,
+        4 * BLOCK_SIZE + half,
+        8 * BLOCK_SIZE,
+    ] {
         for compress in [1, 2, 4] {
             let data = stream(generator(size, 1, 1, compress), size, &[size], 0xFF);
             let zeros = data.iter().filter(|b| **b == 0).count() as f64 / size as f64;
@@ -96,4 +108,55 @@ fn the_compressible_share_is_as_asked() {
             );
         }
     }
+}
+
+/// One call for all of it gives the same bytes as the stream.
+#[test]
+fn the_whole_and_the_stream_are_the_same() {
+    for size in [
+        700,
+        10_000,
+        BLOCK_SIZE + 1,
+        PARALLEL_MIN_BYTES + BLOCK_SIZE / 2,
+    ] {
+        for (dedup, compress) in [(1, 1), (2, 3)] {
+            for threads in [1, 4] {
+                let whole = generate_data(config(size, threads, dedup, compress));
+                let streamed = stream(generator(size, 1, dedup, compress), size, &[size], 0);
+                assert!(
+                    whole.as_slice() == streamed,
+                    "{size} bytes, {dedup}, {compress}, {threads}"
+                );
+            }
+        }
+    }
+}
+
+fn blocks(data: &[u8]) -> HashSet<&[u8]> {
+    data.chunks(BLOCK_SIZE).collect()
+}
+
+/// Programs often count their seeds up, one for each object.
+#[test]
+fn objects_with_neighbouring_seeds_have_no_block_in_common() {
+    let size = 8 * BLOCK_SIZE;
+    let make = |seed| {
+        let mut c = config(size, 1, 1, 1);
+        c.seed = Some(seed);
+        stream(DataGenerator::new(c), size, &[size], 0)
+    };
+    let (a, b) = (make(1000), make(1001));
+    assert!(blocks(&a).is_disjoint(&blocks(&b)));
+}
+
+#[test]
+fn after_a_reset_every_block_is_a_new_one_again() {
+    let size = 4 * BLOCK_SIZE;
+    let mut g = generator(size, 1, 1, 1);
+    let mut data = vec![0u8; size];
+    g.fill_chunk(&mut data[..3 * BLOCK_SIZE]);
+    g.set_seed(Some(9));
+    g.reset();
+    assert_eq!(g.fill_chunk(&mut data), size);
+    assert_eq!(blocks(&data).len(), 4);
 }

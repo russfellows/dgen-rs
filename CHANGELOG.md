@@ -12,11 +12,13 @@ All notable changes to dgen-rs/dgen-py will be documented in this file.
   (issue #12). On one core of a current server CPU, 4 MiB buffers: 44 GB/s instead of 4.
 - **The same seed gives other bytes than in 0.3.0.** They are the same on every CPU, for any number of threads, and however
   a stream is cut into calls.
-- **Threads only where they help.** A call for less than 32 MiB (`constants::PARALLEL_MIN_BYTES`) is done by the calling
-  thread. Waking a pool for each buffer cost far more CPU time than the data on machines with hundreds of CPUs: a
+- **Threads only where they help.** A call for less than 32 MiB (`constants::PARALLEL_MIN_BYTES`) that names no NUMA node is
+  done by the calling thread, also in builds with the `numa` feature (which started a new pool for every call: 25 ms each on
+  a machine with 96 CPUs). Waking a pool for each buffer cost far more CPU time than the data on machines with hundreds of CPUs: a
   storage benchmark that wrote 4 MiB objects spent 87% of its CPU time on idle pool threads looking for work. The
   library's own pool is started when it is first needed, not by every generator.
-- Seeds are scrambled before use: buffers whose seeds are counted up, or spread with a constant, share no data.
+- Seeds are scrambled before use: buffers and objects whose seeds are counted up, or spread with a constant, share no data.
+  Before, an object with seed 1001 had all blocks but one in common with the one with seed 1000.
 
 ### Added
 
@@ -26,6 +28,8 @@ All notable changes to dgen-rs/dgen-py will be documented in this file.
 
 - A multi-threaded `fill_chunk` that started partway through a block left bytes unwritten and gave other data than the same
   stream in one call (issue #11).
+- The compression ratio was too low for objects whose last block is a partial one: 3.0 instead of 4 for 1.5 MiB.
+- `reset()` after a `set_seed()` partway through a stream made the first blocks all the same.
 
 ## [0.3.0] - 2026-07-10
 

@@ -8,8 +8,8 @@
 
 use rand::RngCore;
 use rayon::prelude::*;
-use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::constants::*;
 use crate::fill::{as_uninit, fill_compressible, fill_uninit, scramble};
@@ -1091,54 +1091,81 @@ fn pin_thread_to_cores(core_ids: &[usize]) {
 //     4. PID-file sibling count — counts live dgen processes in /tmp/dgen-<uid>/
 //        and divides the affinity CPU count accordingly
 //     5. Total system CPU count as final fallback
-//   3 to 5 give at most POOL_THREADS_MAX threads: more are slower, on any machine.
+//   With 3 to 5 all processes together get POOL_THREADS_MAX threads, but each at least POOL_THREADS_MIN: more are slower, on any
+//   machine, since the memory is the limit.
 //
 // PID-FILE DESIGN:
 //   On first DataGenerator::new(), we write /tmp/dgen-<euid>/<pid>.
 //   We count all files whose name-as-pid still has a live /proc/<pid>/ entry.
 //   Stale files (crashed processes) are automatically ignored.
 //   On clean exit (Drop or atexit) the file is removed.
-//   Two processes racing at startup both see n=1 briefly → both build a
-//   full-CPU pool → slight transient oversubscription for milliseconds,
-//   then they self-correct on the next init. "Somewhat wrong then right"
-//   is the correct trade-off, per the design intent.
+//   Two processes racing at startup both see n=1 briefly, and correct it a second later (POOL_RECHECK).
 //
-// EXAMPLE: 8 Python DLIO processes on 64-CPU bare-metal host, no affinity set:
-//   Process 1 starts → n=1 → pool=64 threads
-//   Process 2 starts → n=2 → pool=32 threads  (its own new OnceLock)
-//   ...
-//   Process 8 starts → n=8 → pool=8 threads
-//   Each settled process holds an 8-thread pool; 8×8=64 OS threads on 64 CPUs.
+// EXAMPLE: 8 Python DLIO processes on a host with 64 CPUs or more, no affinity set: the first has 32 threads, and within a second
+// of the start of the last all have 4.
 
-static GLOBAL_POOL: OnceLock<Arc<rayon::ThreadPool>> = OnceLock::new();
+/// The pool of this process, and what it was made for.
+struct OwnPool {
+    pool: Arc<rayon::ThreadPool>,
+    threads: usize,
+    process: u32,
+    checked: Instant,
+}
+
+static GLOBAL_POOL: Mutex<Option<OwnPool>> = Mutex::new(None);
 
 /// Return a reference-counted handle to the process-global Rayon thread pool.
 ///
-/// Initialised exactly once (on first call) using the sizing heuristic above.
-/// All subsequent `DataGenerator` instances in the same process share this pool.
+/// Made when it is first needed. All `DataGenerator` instances in the same process share it. Other processes that use the library
+/// come and go, so they are counted again every POOL_RECHECK, and another number of threads means another pool. Whoever still
+/// has the old one can finish with it.
+///
+/// A process that was forked from one with a pool has none of its threads, and gets a pool of its own. (Not covered: a fork in the
+/// very moment in which another thread is in this function.)
 pub fn global_pool() -> Arc<rayon::ThreadPool> {
-    GLOBAL_POOL
-        .get_or_init(|| {
-            // Register PID file and count siblings first, so the pool size is right.
-            register_pid_file();
-            let n = compute_pool_size();
-            tracing::info!(
-                "dgen-data: global Rayon pool initialised with {} threads",
-                n
-            );
-            Arc::new(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(n)
-                    .build()
-                    .expect("failed to build dgen-data global Rayon pool"),
-            )
-        })
-        .clone()
+    let mut current = GLOBAL_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let process = std::process::id();
+    if current.as_ref().is_some_and(|own| own.process != process) {
+        // Not dropped: that would talk to threads that this process does not have.
+        std::mem::forget(current.take());
+    }
+    if let Some(own) = current.as_mut() {
+        if own.checked.elapsed() < POOL_RECHECK {
+            return Arc::clone(&own.pool);
+        }
+        own.checked = Instant::now();
+        if compute_pool_size() == own.threads {
+            return Arc::clone(&own.pool);
+        }
+    } else {
+        // Before the others are counted.
+        register_pid_file();
+    }
+    let threads = compute_pool_size();
+    tracing::info!("dgen-data: global Rayon pool with {threads} threads");
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .expect("failed to build dgen-data global Rayon pool");
+    let pool = Arc::new(pool);
+    *current = Some(OwnPool {
+        pool: Arc::clone(&pool),
+        threads,
+        process,
+        checked: Instant::now(),
+    });
+    pool
 }
 
-/// The share of a process of the CPUs, but no more than are of use.
+/// The share of a process of the threads that are of use, when so many processes use the library. The memory is what they share, and
+/// all together they use it best with POOL_THREADS_MAX threads, but none with less than POOL_THREADS_MIN. Never more than its share
+/// of the CPUs.
 fn threads_for(cpus: usize, processes: usize) -> usize {
-    (cpus / processes.max(1)).clamp(1, POOL_THREADS_MAX)
+    let processes = processes.max(1);
+    (POOL_THREADS_MAX / processes)
+        .max(POOL_THREADS_MIN)
+        .min(cpus / processes)
+        .max(1)
 }
 
 /// Compute how many threads the global pool should use.
@@ -1541,7 +1568,10 @@ mod tests {
             (8, 1, 8),
             (8, 4, 2),
             (4, 8, 1),
-            (64, 8, 8),
+            (64, 8, 4),
+            (576, 2, 16),
+            (576, 16, 2),
+            (576, 64, 2),
             (96, 1, 32),
             (576, 1, 32),
         ] {

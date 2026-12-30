@@ -20,7 +20,8 @@ All notable changes to dgen-rs/dgen-py will be documented in this file.
   a machine with 96 CPUs). Waking a pool for each buffer cost far more CPU time than the data on machines with hundreds of CPUs: a
   storage benchmark that wrote 4 MiB objects spent 87% of its CPU time on idle pool threads looking for work. The
   library's own pool is started when it is first needed, not by every generator.
-- **At most 32 threads of its own**, unless `DGEN_THREADS` says otherwise, for all functions. More are slower: a `fill_chunk` of
+- **At most 32 threads of its own**, unless `DGEN_THREADS` says otherwise, for all functions, and all processes that use the
+  library share them (at least 2 each). They are counted again every second, not only at the start. More are slower: a `fill_chunk` of
   32 MiB goes from 29 GB/s to 137 on a machine with 576 CPUs, and from 40 to 99 on one with 96.
 - Large new buffers (32 MiB and more) ask the kernel for large pages.
 - A generator for a very long stream no longer makes a table of all its blocks first (8 GB of memory for a stream of 1 PB).
@@ -37,6 +38,7 @@ All notable changes to dgen-rs/dgen-py will be documented in this file.
 
 ### Fixed
 
+- A process forked after the library had started its threads hung in its first large call (issue #10). It gets threads of its own.
 - `RollingPool` with a compression ratio above 1 cut its windows from one block, whose zeros are all at the end. So at 2:1 every
   second object of up to 512 KiB was all zeros, all of them equal, and the others did not compress at all. Now each window has its
   own random bytes and its own share of zeros.

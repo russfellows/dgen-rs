@@ -12,11 +12,18 @@ All notable changes to dgen-rs/dgen-py will be documented in this file.
   (issue #12). On one core of a current server CPU, 4 MiB buffers: 44 GB/s instead of 4.
 - **The same seed gives other bytes than in 0.3.0.** They are the same on every CPU, for any number of threads, and however
   a stream is cut into calls.
+- **Compressible data compresses evenly.** With a compression ratio above 1 every piece of 4 KiB now has its share of random bytes
+  and its share of zeros. Before, all zeros were at the end of each block of 1 MiB: at 2:1, storage that compresses in units of
+  up to 512 KiB found units of zeros alone, which many systems do not store at all, and units that did not compress.
 - **Threads only where they help.** A call for less than 32 MiB (`constants::PARALLEL_MIN_BYTES`) that names no NUMA node is
   done by the calling thread, also in builds with the `numa` feature (which started a new pool for every call: 25 ms each on
   a machine with 96 CPUs). Waking a pool for each buffer cost far more CPU time than the data on machines with hundreds of CPUs: a
   storage benchmark that wrote 4 MiB objects spent 87% of its CPU time on idle pool threads looking for work. The
   library's own pool is started when it is first needed, not by every generator.
+- **At most 32 threads of its own**, unless `DGEN_THREADS` says otherwise, for all functions. More are slower: a `fill_chunk` of
+  32 MiB goes from 29 GB/s to 137 on a machine with 576 CPUs, and from 40 to 99 on one with 96.
+- Large new buffers (32 MiB and more) ask the kernel for large pages.
+- A generator for a very long stream no longer makes a table of all its blocks first (8 GB of memory for a stream of 1 PB).
 - Seeds are scrambled before use: buffers and objects whose seeds are counted up, or spread with a constant, share no data.
   Before, an object with seed 1001 had all blocks but one in common with the one with seed 1000.
 
@@ -25,6 +32,7 @@ All notable changes to dgen-rs/dgen-py will be documented in this file.
 
 ### Added
 
+- Wheels for Python 3.14.
 - `fill_random(buf, seed)`: overwrite a buffer that the caller keeps and reuses, on the calling thread. No allocation.
 
 ### Fixed

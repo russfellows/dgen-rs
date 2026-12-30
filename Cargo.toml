@@ -60,6 +60,7 @@ pyo3 = { version = "0.27", features = ["extension-module"], optional = true }
 # NUMA topology detection and thread pinning
 hwlocality = { version = "1.0.0-alpha.11", optional = true }
 core_affinity = { version = "0.8", optional = true }
+libc = "0.2"  # to ask for large pages
 num_cpus = "1.16"  # Required for NUMA detection
 
 # Logging

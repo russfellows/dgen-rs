@@ -31,3 +31,14 @@ pub const FILL_LANES: usize = 8;
 
 /// Windows of [`RollingPool`](crate::RollingPool) of at least this size lie on such a boundary: a page, as direct I/O wants it.
 pub const WINDOW_ALIGN: usize = 4096;
+
+/// Data with a compression ratio above 1 has that ratio in every piece of this size: some random bytes, then zeros.
+pub const COMPRESSION_PIECE: usize = 4096;
+
+/// The library's own threads are at most so many, unless DGEN_THREADS or RAYON_NUM_THREADS says otherwise. Measured with 32 MiB to
+/// 1 GiB on machines with 96 and with 576 CPUs: 32 are the best on the one and close to it on the other, and a thread for each
+/// CPU is two to five times slower.
+pub const POOL_THREADS_MAX: usize = 32;
+
+/// The kernel's large pages. Large new buffers ask for them.
+pub const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;

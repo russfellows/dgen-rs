@@ -27,9 +27,9 @@
 //! The buffer lies on a page boundary, and so does every window of a page (4 KiB) or more. Direct I/O (`O_DIRECT`) takes such
 //! windows as they are, without a copy. Smaller windows follow each other without a gap.
 //!
-//! With a compression ratio above 1 every window is made for itself, at the start of the buffer: random bytes, then its share
-//! of zeros. Cut from a block, one window would be all zeros and the next would not compress at all. The deduplication ratio
-//! has no effect within a buffer, which is a single block.
+//! With a compression ratio above 1 every window is made for itself, at the start of the buffer. Cut from a block, a window
+//! smaller than a page could be all zeros and the next might not compress at all. The deduplication ratio has no effect within
+//! a buffer, which is a single block.
 //!
 //! For objects larger than [`BLOCK_SIZE`], the pool is bypassed and data is
 //! generated on demand (the network/storage round-trip dominates anyway).
@@ -95,14 +95,14 @@ impl Block {
         self.pages.len() * WINDOW_ALIGN
     }
 
-    /// Overwrite the beginning: `size` random bytes of `seed`, the last `zeros` of which are zeros instead.
-    fn write(&mut self, size: usize, zeros: usize, seed: u64) {
+    /// Overwrite the beginning with `size` bytes of `seed` that compress by `compress`.
+    fn write(&mut self, size: usize, compress: usize, seed: u64) {
         assert!(size <= self.room());
         // SAFETY: the pages are arrays of bytes, one after another without gaps, and `&mut self` is exclusive.
         let bytes = unsafe {
             std::slice::from_raw_parts_mut(self.pages.as_mut_ptr().cast::<MaybeUninit<u8>>(), size)
         };
-        fill_block_piece(bytes, size, 0, 0, zeros, seed);
+        fill_block_piece(bytes, size, 0, 0, compress, seed);
         self.written = size;
     }
 }
@@ -179,9 +179,7 @@ impl RollingPool {
         }
 
         if self.compress > 1 {
-            // Its share of zeros, rounded down so that it is never zeros alone.
-            let zeros = size - size.div_ceil(self.compress);
-            return self.overwrite(size, zeros);
+            return self.overwrite(size);
         }
 
         // A window of a page or more starts on a page.
@@ -246,12 +244,12 @@ impl RollingPool {
         self.data = Bytes::new();
         self.position = 0;
         if self.compress == 1 {
-            self.data = self.overwrite(BLOCK_SIZE, 0);
+            self.data = self.overwrite(BLOCK_SIZE);
         }
     }
 
     /// New data in the buffer, or in another one if a window of this one is still alive.
-    fn overwrite(&mut self, size: usize, zeros: usize) -> Bytes {
+    fn overwrite(&mut self, size: usize) -> Bytes {
         // Ours goes first, or the buffer would still be in use.
         self.data = Bytes::new();
         // Nor one much larger than the window, which would keep all of it alive.
@@ -261,7 +259,7 @@ impl RollingPool {
             self.block = Arc::new(Block::new(size));
         }
         let block = Arc::get_mut(&mut self.block).expect("nobody else has it");
-        block.write(size, zeros, self.seed);
+        block.write(size, self.compress, self.seed);
         self.seed = self.seed.wrapping_add(1);
         Bytes::from_owner(Window(Arc::clone(&self.block)))
     }

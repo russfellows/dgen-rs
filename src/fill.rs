@@ -16,7 +16,7 @@
 //! scrambled before the streams' states are drawn from it: without that, seeds that differ by SplitMix64's own
 //! increment would share streams, and buffers written one after another would repeat each other's numbers.
 
-use crate::constants::FILL_LANES as LANES;
+use crate::constants::{COMPRESSION_PIECE as PIECE, FILL_LANES as LANES};
 use std::mem::MaybeUninit;
 
 /// Bytes of one step: one 64-bit number of every stream.
@@ -243,13 +243,81 @@ unsafe fn fill_with(version: Version, out: &mut [MaybeUninit<u8>], seed: u64, sk
     if head > 0 {
         first.copy_from_slice(&bytes_of(streams.step())[used..used + head]);
     }
-    let steps = rest.len() / STEP;
-    let (whole, tail) = rest.split_at_mut(steps * STEP);
+    // SAFETY: the CPU can run it.
+    unsafe { write_next(version, &mut streams, rest) };
+}
+
+/// Write the next numbers of the streams. The rest of a last step that is not used up is lost.
+///
+/// # Safety
+/// The CPU can run `version`.
+unsafe fn write_next(version: Version, streams: &mut Streams, out: &mut [MaybeUninit<u8>]) {
+    let steps = out.len() / STEP;
+    let (whole, tail) = out.split_at_mut(steps * STEP);
     // SAFETY: `whole` has room for `steps` steps.
-    unsafe { (version.write)(&mut streams, whole.as_mut_ptr().cast(), steps) };
+    unsafe { (version.write)(streams, whole.as_mut_ptr().cast(), steps) };
     if !tail.is_empty() {
         let n = tail.len();
         tail.copy_from_slice(&bytes_of(streams.step())[..n]);
+    }
+}
+
+/// Write the bytes `offset..offset + out.len()` of a block of `len` bytes that compresses by `ratio`.
+///
+/// Every piece of [`COMPRESSION_PIECE`](crate::constants::COMPRESSION_PIECE) bytes begins with its share of random bytes, and the
+/// rest of it is zeros. So storage that compresses in units of 4 KiB or more finds the same ratio everywhere, and no unit of
+/// zeros alone, which many systems do not store at all.
+pub(crate) fn fill_compressible(
+    out: &mut [MaybeUninit<u8>],
+    seed: u64,
+    offset: usize,
+    len: usize,
+    ratio: usize,
+) {
+    let best = versions().next().expect("the plain one");
+    // SAFETY: the CPU can run it.
+    unsafe { fill_compressible_with(best, out, seed, offset, len, ratio) }
+}
+
+/// # Safety
+/// The CPU can run `version`.
+unsafe fn fill_compressible_with(
+    version: Version,
+    out: &mut [MaybeUninit<u8>],
+    seed: u64,
+    offset: usize,
+    len: usize,
+    ratio: usize,
+) {
+    let mut streams = Streams::new(seed);
+    // Each piece begins with a new step.
+    let passed = offset / PIECE * PIECE.div_ceil(ratio).div_ceil(STEP);
+    // SAFETY: nothing is stored.
+    unsafe { (version.pass)(&mut streams, std::ptr::null_mut(), passed) };
+    let mut at = offset;
+    let mut rest = out;
+    while !rest.is_empty() {
+        let within = at % PIECE;
+        // The last piece of a block may be shorter.
+        let piece_len = PIECE.min(len - (at - within));
+        let random = piece_len.div_ceil(ratio);
+        let n = (piece_len - within).min(rest.len());
+        let (part, later) = rest.split_at_mut(n);
+        let mut write = |piece: &mut [MaybeUninit<u8>]| {
+            let (first, zeros) = piece.split_at_mut(random);
+            // SAFETY: the CPU can run it.
+            unsafe { write_next(version, &mut streams, first) };
+            zeros.fill(MaybeUninit::new(0));
+        };
+        if n == piece_len {
+            write(part);
+        } else {
+            let mut piece = [MaybeUninit::uninit(); PIECE];
+            write(&mut piece[..piece_len]);
+            part.copy_from_slice(&piece[within..within + n]);
+        }
+        at += n;
+        rest = later;
     }
 }
 
@@ -305,6 +373,42 @@ mod tests {
                     // SAFETY: `versions` gives only those that this CPU can run.
                     unsafe { fill_with(version, as_uninit(&mut v), 42, SKIP) };
                     assert!(v == expected, "version {n}, {len} bytes over {before:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compressible_blocks_are_the_same_from_every_version_and_however_they_are_cut() {
+        for len in [1, 100, PIECE, PIECE + 1, 5 * PIECE + 700] {
+            for ratio in [2, 3, 5, 10_000] {
+                let mut whole = vec![0xFFu8; len];
+                fill_compressible(as_uninit(&mut whole), 9, 0, len, ratio);
+                for piece in whole.chunks(PIECE) {
+                    let random = piece.len().div_ceil(ratio);
+                    assert!(piece[random..].iter().all(|b| *b == 0), "{len}, {ratio}");
+                }
+                for version in versions() {
+                    for offset in [0, 1, 700, PIECE - 1, PIECE, 3 * PIECE + 5] {
+                        for n in [1, 64, PIECE - 1, 2 * PIECE + 3, len] {
+                            if offset >= len {
+                                continue;
+                            }
+                            let n = n.min(len - offset);
+                            for before in [0x00, 0xFF] {
+                                let mut v = vec![before; n];
+                                let out = as_uninit(&mut v);
+                                // SAFETY: `versions` gives only those that this CPU can run.
+                                unsafe {
+                                    fill_compressible_with(version, out, 9, offset, len, ratio)
+                                };
+                                assert!(
+                                    v == whole[offset..offset + n],
+                                    "{len}, {ratio}: {n} bytes from {offset}"
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }

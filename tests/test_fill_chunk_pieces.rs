@@ -160,3 +160,30 @@ fn after_a_reset_every_block_is_a_new_one_again() {
     assert_eq!(g.fill_chunk(&mut data), size);
     assert_eq!(blocks(&data).len(), 4);
 }
+
+/// Storage compresses in units of its own, 4 KiB or more. Each must find the ratio that was asked, wherever it begins, and never
+/// zeros alone: those it may not store at all.
+#[test]
+fn every_unit_of_4_kib_or_more_has_the_ratio_that_was_asked() {
+    let size = 3 * BLOCK_SIZE + BLOCK_SIZE / 2;
+    for compress in [2, 3, 4] {
+        for data in [
+            stream(generator(size, 1, 1, compress), size, &[123_457], 0xFF),
+            generate_data(config(size, 1, 1, compress))
+                .as_slice()
+                .to_vec(),
+        ] {
+            for unit in [4096, 8192, 32 << 10, 128 << 10] {
+                for (n, part) in data.chunks_exact(unit).enumerate() {
+                    let zeros = part.iter().filter(|b| **b == 0).count() as f64 / unit as f64;
+                    let share = 1.0 - 1.0 / compress as f64;
+                    let expected = share + (1.0 - share) / 256.0;
+                    assert!(
+                        (zeros - expected).abs() < 0.02,
+                        "{compress}:1, unit {n} of {unit}: {zeros:.3}"
+                    );
+                }
+            }
+        }
+    }
+}

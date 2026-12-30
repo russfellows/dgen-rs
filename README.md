@@ -374,6 +374,8 @@ Choose based on the workload you are testing — not performance:
 | 2.0 | 2:1 compressible (text, logs) | Realistic mixed workloads |
 | 4.0+ | Highly compressible | Dedup/compress stress tests |
 
+The ratio holds in every 4 KiB of the data (v0.4.0), so storage finds it whatever unit it compresses in.
+
 `compress_ratio=2.0` generates data ~30–50% faster (more zero bytes) but inflates
 storage efficiency metrics if compression is enabled on the target system.
 `dedup_ratio` has < 1% performance variance.
@@ -390,6 +392,9 @@ by all callers.
 2. `RAYON_NUM_THREADS` env var
 3. `cpu_affinity ÷ live_sibling_dgen_processes` — PID files in `/tmp/dgen-<uid>/`
 4. Total logical CPUs (fallback)
+
+3 and 4 give at most 32 threads (v0.4.0): more are slower, also on machines with hundreds of CPUs. A call for less than 32 MiB is
+done by the calling thread alone, at some 25 to 45 GB/s.
 
 **Concurrency benchmark (28-core Xeon, 8 MiB objects, 5 s):**
 

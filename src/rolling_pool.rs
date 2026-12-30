@@ -27,6 +27,10 @@
 //! The buffer lies on a page boundary, and so does every window of a page (4 KiB) or more. Direct I/O (`O_DIRECT`) takes such
 //! windows as they are, without a copy. Smaller windows follow each other without a gap.
 //!
+//! With a compression ratio above 1 every window is made for itself, at the start of the buffer: random bytes, then its share
+//! of zeros. Cut from a block, one window would be all zeros and the next would not compress at all. The deduplication ratio
+//! has no effect within a buffer, which is a single block.
+//!
 //! For objects larger than [`BLOCK_SIZE`], the pool is bypassed and data is
 //! generated on demand (the network/storage round-trip dominates anyway).
 //!
@@ -62,32 +66,44 @@
 use bytes::Bytes;
 
 use crate::constants::{BLOCK_SIZE, WINDOW_ALIGN};
-use crate::generator::{generate_data_simple, DataGenerator, GeneratorConfig, NumaMode};
+use crate::generator::{fill_block_piece, generate_call_entropy, generate_data_simple};
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 /// Memory of a page, on a page boundary
 #[repr(C, align(4096))]
-#[derive(Clone)]
 struct Page([u8; WINDOW_ALIGN]);
 
 const _: () = assert!(align_of::<Page>() == WINDOW_ALIGN && size_of::<Page>() == WINDOW_ALIGN);
 
-/// The buffer of a pool
-struct Block(Vec<Page>);
+/// The buffer of a pool. Its first `written` bytes have data.
+struct Block {
+    pages: Box<[MaybeUninit<Page>]>,
+    written: usize,
+}
 
 impl Block {
-    fn new() -> Self {
-        Self(vec![Page([0; WINDOW_ALIGN]); BLOCK_SIZE / WINDOW_ALIGN])
+    /// With room for `size` bytes, not zeroed.
+    fn new(size: usize) -> Self {
+        Self {
+            pages: Box::new_uninit_slice(size.div_ceil(WINDOW_ALIGN)),
+            written: 0,
+        }
     }
 
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: the pages are arrays of bytes, one after another without gaps.
-        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), BLOCK_SIZE) }
+    fn room(&self) -> usize {
+        self.pages.len() * WINDOW_ALIGN
     }
 
-    fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as above, and `&mut self` is exclusive.
-        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), BLOCK_SIZE) }
+    /// Overwrite the beginning: `size` random bytes of `seed`, the last `zeros` of which are zeros instead.
+    fn write(&mut self, size: usize, zeros: usize, seed: u64) {
+        assert!(size <= self.room());
+        // SAFETY: the pages are arrays of bytes, one after another without gaps, and `&mut self` is exclusive.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(self.pages.as_mut_ptr().cast::<MaybeUninit<u8>>(), size)
+        };
+        fill_block_piece(bytes, size, 0, 0, zeros, seed);
+        self.written = size;
     }
 }
 
@@ -96,7 +112,8 @@ struct Window(Arc<Block>);
 
 impl AsRef<[u8]> for Window {
     fn as_ref(&self) -> &[u8] {
-        self.0.bytes()
+        // SAFETY: `write` has written so many bytes, and nobody writes while a window has the block.
+        unsafe { std::slice::from_raw_parts(self.0.pages.as_ptr().cast(), self.0.written) }
     }
 }
 
@@ -110,6 +127,8 @@ pub struct RollingPool {
     data: Bytes,
     // Byte cursor: next slice starts here.
     position: usize,
+    // Seed of the next fill. Counted up: the generator scrambles seeds, so neighbours share nothing.
+    seed: u64,
     // Generation parameters — a change triggers a refill.
     dedup: usize,
     compress: usize,
@@ -127,9 +146,10 @@ impl RollingPool {
     /// - `compress`: Compression factor.  `1` = incompressible.
     pub fn new(dedup: usize, compress: usize) -> Self {
         let mut pool = Self {
-            block: Arc::new(Block::new()),
+            block: Arc::new(Block::new(BLOCK_SIZE)),
             data: Bytes::new(),
             position: 0,
+            seed: generate_call_entropy(),
             dedup: dedup.max(1),
             compress: compress.max(1),
         };
@@ -156,6 +176,12 @@ impl RollingPool {
             let mut buf = generate_data_simple(size, self.dedup, self.compress);
             buf.truncate(size);
             return buf.into_bytes();
+        }
+
+        if self.compress > 1 {
+            // Its share of zeros, rounded down so that it is never zeros alone.
+            let zeros = size - size.div_ceil(self.compress);
+            return self.overwrite(size, zeros);
         }
 
         // A window of a page or more starts on a page.
@@ -207,6 +233,8 @@ impl RollingPool {
     }
 
     /// Bytes remaining in the current pool before the next refill.
+    ///
+    /// 0 with a compression ratio above 1: then every window is made when it is asked for.
     pub fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.position)
     }
@@ -214,26 +242,25 @@ impl RollingPool {
     // ── Private helpers ───────────────────────────────────────────────────────
 
     fn refill(&mut self) {
+        // With compression every window is made for itself.
+        self.data = Bytes::new();
+        self.position = 0;
+        if self.compress == 1 {
+            self.data = self.overwrite(BLOCK_SIZE, 0);
+        }
+    }
+
+    /// New data in the buffer, or in another one if a window of this one is still alive.
+    fn overwrite(&mut self, size: usize, zeros: usize) -> Bytes {
         // Ours goes first, or the buffer would still be in use.
         self.data = Bytes::new();
-        if Arc::get_mut(&mut self.block).is_none() {
-            self.block = Arc::new(Block::new());
+        if Arc::get_mut(&mut self.block).is_none_or(|block| block.room() < size) {
+            self.block = Arc::new(Block::new(size));
         }
         let block = Arc::get_mut(&mut self.block).expect("nobody else has it");
-        let written = DataGenerator::new(GeneratorConfig {
-            size: BLOCK_SIZE,
-            dedup_factor: self.dedup,
-            compress_factor: self.compress,
-            numa_mode: NumaMode::Disabled,
-            max_threads: Some(1),
-            numa_node: None,
-            block_size: None,
-            seed: None,
-        })
-        .fill_chunk(block.bytes_mut());
-        debug_assert_eq!(written, BLOCK_SIZE);
-        self.data = Bytes::from_owner(Window(Arc::clone(&self.block)));
-        self.position = 0;
+        block.write(size, zeros, self.seed);
+        self.seed = self.seed.wrapping_add(1);
+        Bytes::from_owner(Window(Arc::clone(&self.block)))
     }
 }
 
@@ -262,6 +289,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Storage that compresses or deduplicates sees each object for itself.
+    #[test]
+    fn every_window_has_its_own_share_of_zeros() {
+        for compress in [2, 4] {
+            let mut pool = RollingPool::new(1, compress);
+            let mut seen = std::collections::HashSet::new();
+            let mut held = Vec::new();
+            for size in [1000, WINDOW_ALIGN, 64 << 10, 600_000, BLOCK_SIZE] {
+                for n in 0..20 {
+                    let window = pool.next_slice(size);
+                    assert_eq!(window.len(), size);
+                    assert_eq!(window.as_ptr() as usize % WINDOW_ALIGN, 0);
+                    let zeros = window.iter().filter(|b| **b == 0).count() as f64 / size as f64;
+                    // One random byte in 256 is a zero too.
+                    let expected = 1.0 - (1.0 - 1.0 / 256.0) / compress as f64;
+                    assert!(
+                        (zeros - expected).abs() < 0.03,
+                        "{size}, {compress}:1: {zeros:.2}"
+                    );
+                    assert!(seen.insert(window[..16].to_vec()), "the same data twice");
+                    if n % 2 == 0 {
+                        held.push((window.clone(), window.to_vec()));
+                    }
+                }
+            }
+            assert!(held.iter().all(|(window, content)| window == content));
+        }
+        assert_eq!(RollingPool::new(1, 2).next_slice(1).len(), 1);
     }
 
     #[test]

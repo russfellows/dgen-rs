@@ -29,6 +29,9 @@ All notable changes to dgen-rs/dgen-py will be documented in this file.
 
 ### Fixed
 
+- `RollingPool` with a compression ratio above 1 cut its windows from one block, whose zeros are all at the end. So at 2:1 every
+  second object of up to 512 KiB was all zeros, all of them equal, and the others did not compress at all. Now each window has its
+  own random bytes and its own share of zeros.
 - A multi-threaded `fill_chunk` that started partway through a block left bytes unwritten and gave other data than the same
   stream in one call (issue #11).
 - The compression ratio was too low for objects whose last block is a partial one: 3.0 instead of 4 for 1.5 MiB.

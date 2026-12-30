@@ -731,7 +731,7 @@ fn zeros_in(zeros: usize, whole: usize, len: usize) -> usize {
 ///
 /// `ub` is the number of the unique block: blocks with the same number and `seed_base` are identical (deduplication). The seed
 /// of the block is the scrambled `seed_base` plus `ub`, so objects with neighbouring seeds have no block in common.
-fn fill_block_piece(
+pub(crate) fn fill_block_piece(
     out: &mut [MaybeUninit<u8>],
     block_len: usize,
     offset: usize,
@@ -760,7 +760,7 @@ fn fill_block(out: &mut [u8], ub: usize, copy_len: usize, seed_base: u64) {
 }
 
 /// Generate per-call entropy from time + urandom
-fn generate_call_entropy() -> u64 {
+pub(crate) fn generate_call_entropy() -> u64 {
     let time_entropy = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

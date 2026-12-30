@@ -6,7 +6,9 @@
 //!
 //! [`fill_random`] overwrites a buffer the caller keeps and reuses. It runs [`LANES`] independent xoshiro256++ streams
 //! side by side, so that one vector instruction advances all of them. The bytes depend only on the seed, never on the
-//! CPU: the same code is compiled for AVX-512, for AVX2 and for the plain target, and the best one is chosen at run time.
+//! CPU: there is a version for AVX-512, one for AVX2 and a plain one, and the best is chosen at run time. The vector
+//! instructions are written out. Left to the compiler, the loop was ten times slower in programs built without link-time
+//! optimisation.
 //!
 //! # Which seeds
 //!
@@ -94,12 +96,142 @@ fn bytes_of(numbers: [u64; LANES]) -> [MaybeUninit<u8>; STEP] {
     unsafe { std::mem::transmute(numbers.map(u64::to_le)) }
 }
 
-#[inline(always)]
-fn fill(out: &mut [MaybeUninit<u8>], seed: u64, skip: usize) {
-    let mut streams = Streams::new(seed);
-    for _ in 0..skip / STEP {
-        streams.step();
+/// Advances all streams `steps` times. With `STORE` the numbers go to `out`, which must have room for them; without it `out` is
+/// not used.
+type Run = unsafe fn(streams: &mut Streams, out: *mut u8, steps: usize);
+
+unsafe fn run_plain<const STORE: bool>(streams: &mut Streams, out: *mut u8, steps: usize) {
+    for n in 0..steps {
+        let numbers = streams.step();
+        if STORE {
+            // SAFETY: the caller has room for `steps` steps.
+            unsafe {
+                out.add(n * STEP)
+                    .cast::<[MaybeUninit<u8>; STEP]>()
+                    .write_unaligned(bytes_of(numbers))
+            };
+        }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn run_avx2<const STORE: bool>(streams: &mut Streams, out: *mut u8, steps: usize) {
+    use std::arch::x86_64::*;
+    /// Half of the streams fit in a register.
+    const HALF: usize = LANES / 2;
+    macro_rules! rotate_left {
+        ($x:expr, $by:literal) => {
+            _mm256_or_si256(
+                _mm256_slli_epi64::<$by>($x),
+                _mm256_srli_epi64::<{ 64 - $by }>($x),
+            )
+        };
+    }
+    for half in 0..2 {
+        let at = |word: &mut Words| word.0[half * HALF..][..HALF].as_mut_ptr().cast::<__m256i>();
+        let state = streams.0.each_mut().map(at);
+        // SAFETY: each points to HALF numbers of the state, and the caller has room for `steps` steps.
+        unsafe {
+            let [mut s0, mut s1, mut s2, mut s3] = state.map(|p| _mm256_loadu_si256(p));
+            for n in 0..steps {
+                let sum = _mm256_add_epi64(s0, s3);
+                let number = _mm256_add_epi64(rotate_left!(sum, 23), s0);
+                let t = _mm256_slli_epi64::<17>(s1);
+                s2 = _mm256_xor_si256(s2, s0);
+                s3 = _mm256_xor_si256(s3, s1);
+                s1 = _mm256_xor_si256(s1, s2);
+                s0 = _mm256_xor_si256(s0, s3);
+                s2 = _mm256_xor_si256(s2, t);
+                s3 = rotate_left!(s3, 45);
+                if STORE {
+                    _mm256_storeu_si256(out.add(n * STEP + half * STEP / 2).cast(), number);
+                }
+            }
+            for (to, word) in state.into_iter().zip([s0, s1, s2, s3]) {
+                _mm256_storeu_si256(to, word);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn run_avx512<const STORE: bool>(streams: &mut Streams, out: *mut u8, steps: usize) {
+    use std::arch::x86_64::*;
+    let state = streams
+        .0
+        .each_mut()
+        .map(|word| word.0.as_mut_ptr().cast::<__m512i>());
+    // SAFETY: each points to the LANES numbers of a word of the state, and the caller has room for `steps` steps.
+    unsafe {
+        let [mut s0, mut s1, mut s2, mut s3] = state.map(|p| _mm512_loadu_si512(p));
+        for n in 0..steps {
+            let number = _mm512_add_epi64(_mm512_rol_epi64::<23>(_mm512_add_epi64(s0, s3)), s0);
+            let t = _mm512_slli_epi64::<17>(s1);
+            s2 = _mm512_xor_si512(s2, s0);
+            s3 = _mm512_xor_si512(s3, s1);
+            s1 = _mm512_xor_si512(s1, s2);
+            s0 = _mm512_xor_si512(s0, s3);
+            s2 = _mm512_xor_si512(s2, t);
+            s3 = _mm512_rol_epi64::<45>(s3);
+            if STORE {
+                _mm512_storeu_si512(out.add(n * STEP).cast(), number);
+            }
+        }
+        for (to, word) in state.into_iter().zip([s0, s1, s2, s3]) {
+            _mm512_storeu_si512(to, word);
+        }
+    }
+}
+
+/// A version of the loop: to pass over numbers, and to write them.
+#[derive(Clone, Copy)]
+struct Version {
+    pass: Run,
+    write: Run,
+}
+
+const PLAIN: Version = Version {
+    pass: run_plain::<false>,
+    write: run_plain::<true>,
+};
+#[cfg(target_arch = "x86_64")]
+const AVX2: Version = Version {
+    pass: run_avx2::<false>,
+    write: run_avx2::<true>,
+};
+#[cfg(target_arch = "x86_64")]
+const AVX512: Version = Version {
+    pass: run_avx512::<false>,
+    write: run_avx512::<true>,
+};
+
+/// The versions that this CPU can run, the best first.
+fn versions() -> impl Iterator<Item = Version> {
+    #[cfg(target_arch = "x86_64")]
+    let vector = [
+        is_x86_feature_detected!("avx512f").then_some(AVX512),
+        is_x86_feature_detected!("avx2").then_some(AVX2),
+    ];
+    #[cfg(not(target_arch = "x86_64"))]
+    let vector: [Option<Version>; 0] = [];
+    vector.into_iter().flatten().chain([PLAIN])
+}
+
+/// Write the bytes `skip..skip + out.len()` of the stream of `seed`. Every byte of `out` is written.
+pub(crate) fn fill_uninit(out: &mut [MaybeUninit<u8>], seed: u64, skip: usize) {
+    let best = versions().next().expect("the plain one");
+    // SAFETY: the CPU can run it.
+    unsafe { fill_with(best, out, seed, skip) }
+}
+
+/// # Safety
+/// The CPU can run `version`.
+unsafe fn fill_with(version: Version, out: &mut [MaybeUninit<u8>], seed: u64, skip: usize) {
+    let mut streams = Streams::new(seed);
+    // SAFETY: nothing is stored.
+    unsafe { (version.pass)(&mut streams, std::ptr::null_mut(), skip / STEP) };
     // The rest of a step that `skip` ends in.
     let used = skip % STEP;
     let head = if used == 0 {
@@ -111,47 +243,14 @@ fn fill(out: &mut [MaybeUninit<u8>], seed: u64, skip: usize) {
     if head > 0 {
         first.copy_from_slice(&bytes_of(streams.step())[used..used + head]);
     }
-    let mut steps = rest.chunks_exact_mut(STEP);
-    for step in &mut steps {
-        step.copy_from_slice(&bytes_of(streams.step()));
-    }
-    let tail = steps.into_remainder();
+    let steps = rest.len() / STEP;
+    let (whole, tail) = rest.split_at_mut(steps * STEP);
+    // SAFETY: `whole` has room for `steps` steps.
+    unsafe { (version.write)(&mut streams, whole.as_mut_ptr().cast(), steps) };
     if !tail.is_empty() {
         let n = tail.len();
         tail.copy_from_slice(&bytes_of(streams.step())[..n]);
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn fill_avx2(out: &mut [MaybeUninit<u8>], seed: u64, skip: usize) {
-    fill(out, seed, skip)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq")]
-fn fill_avx512(out: &mut [MaybeUninit<u8>], seed: u64, skip: usize) {
-    fill(out, seed, skip)
-}
-
-/// Write the bytes `skip..skip + out.len()` of the stream of `seed`. Every byte of `out` is written.
-pub(crate) fn fill_uninit(out: &mut [MaybeUninit<u8>], seed: u64, skip: usize) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx512f")
-            && is_x86_feature_detected!("avx512vl")
-            && is_x86_feature_detected!("avx512bw")
-            && is_x86_feature_detected!("avx512dq")
-        {
-            // SAFETY: the CPU has the features.
-            return unsafe { fill_avx512(out, seed, skip) };
-        }
-        if is_x86_feature_detected!("avx2") {
-            // SAFETY: the CPU has the feature.
-            return unsafe { fill_avx2(out, seed, skip) };
-        }
-    }
-    fill(out, seed, skip)
 }
 
 /// View initialised bytes as bytes to be written.
@@ -193,31 +292,19 @@ mod tests {
 
     #[test]
     fn every_version_gives_the_same_bytes_and_writes_every_byte() {
-        type Fill = fn(&mut [MaybeUninit<u8>], u64, usize);
-        let mut versions: Vec<(&str, Fill)> = vec![("plain", |o, s, k| fill(o, s, k))];
-        #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("avx2") {
-                // SAFETY: checked just above.
-                versions.push(("avx2", |o, s, k| unsafe { fill_avx2(o, s, k) }));
-            }
-            if is_x86_feature_detected!("avx512f")
-                && is_x86_feature_detected!("avx512vl")
-                && is_x86_feature_detected!("avx512bw")
-                && is_x86_feature_detected!("avx512dq")
-            {
-                // SAFETY: checked just above.
-                versions.push(("avx512", |o, s, k| unsafe { fill_avx512(o, s, k) }));
-            }
-        }
         for len in LENGTHS {
-            let expected = made(len, 42);
-            for (name, version) in &versions {
+            // Not from the start, so that numbers are passed over too, and a step is begun in the middle.
+            const SKIP: usize = 3 * STEP + 5;
+            let mut expected = vec![0u8; len];
+            // SAFETY: any CPU can run it.
+            unsafe { fill_with(PLAIN, as_uninit(&mut expected), 42, SKIP) };
+            for (n, version) in versions().enumerate() {
                 // A byte that is not written keeps what was there: 0x00 in one buffer, 0xFF in the other.
                 for before in [0x00, 0xFF] {
                     let mut v = vec![before; len];
-                    version(as_uninit(&mut v), 42, 0);
-                    assert!(v == expected, "{name}, {len} bytes over {before:#x}");
+                    // SAFETY: `versions` gives only those that this CPU can run.
+                    unsafe { fill_with(version, as_uninit(&mut v), 42, SKIP) };
+                    assert!(v == expected, "version {n}, {len} bytes over {before:#x}");
                 }
             }
         }

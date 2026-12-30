@@ -2,6 +2,7 @@
 name = "dgen-data"
 version = "0.4.0"
 edition = "2021"
+rust-version = "1.89"  # AVX-512 intrinsics
 authors = ["Russ Fellows <russ.fellows@gmail.com>"]
 license = "MIT OR Apache-2.0"
 description = "High-performance random data generation with controllable deduplication and compression"

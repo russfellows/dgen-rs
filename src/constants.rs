@@ -51,6 +51,9 @@ pub const POOL_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 /// A process that made no large call for so long does not count for the others
 pub const POOL_ACTIVE: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Threads that the system refused are not asked for again so soon
+pub const POOL_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The kernel's large pages. Large new buffers ask for them.
 pub const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 

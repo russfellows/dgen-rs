@@ -1115,6 +1115,8 @@ struct OwnPool {
     processes: usize,
     process: u32,
     checked: Instant,
+    /// So many threads could not be had, then.
+    refused: Option<(usize, Instant)>,
 }
 
 static GLOBAL_POOL: Mutex<Option<OwnPool>> = Mutex::new(None);
@@ -1147,7 +1149,13 @@ fn own_pool() -> (Arc<rayon::ThreadPool>, usize) {
             show_that_we_are_active(&dir);
             own.processes = count_active_processes(&dir);
         }
-        if recent || compute_pool_size(own.processes) == own.threads {
+        // To try costs the program the threads that it may still start, for a moment. So not again soon.
+        let refused = |wanted: usize| {
+            own.refused
+                .is_some_and(|(threads, at)| wanted >= threads && at.elapsed() < POOL_RETRY)
+        };
+        let keep = |wanted: usize| wanted == own.threads || refused(wanted);
+        if recent || keep(compute_pool_size(own.processes)) {
             return (Arc::clone(&own.pool), own.processes);
         }
     } else {
@@ -1161,12 +1169,13 @@ fn own_pool() -> (Arc<rayon::ThreadPool>, usize) {
         Err(e) => {
             // This process may have no more threads. Then the pool it has must do.
             let own = current
-                .as_ref()
+                .as_mut()
                 .unwrap_or_else(|| panic!("failed to build dgen-data global Rayon pool: {e}"));
             tracing::warn!(
                 "dgen-data: still {} threads and not {threads}: {e}",
                 own.threads
             );
+            own.refused = Some((threads, Instant::now()));
             return (Arc::clone(&own.pool), own.processes);
         }
     };
@@ -1176,6 +1185,7 @@ fn own_pool() -> (Arc<rayon::ThreadPool>, usize) {
         processes,
         process,
         checked: Instant::now(),
+        refused: None,
     });
     (pool, processes)
 }
@@ -1263,7 +1273,8 @@ fn show_that_we_are_active(dir: &std::path::Path) {
 }
 
 /// Count the processes that are using the library now, this one included: those whose files in `dir` are recent. One that made a large
-/// call some time ago and does something else since takes nothing from the others.
+/// call some time ago and does something else since takes nothing from the others. (Neither does one that is inside a single call
+/// for longer than POOL_ACTIVE.)
 fn count_active_processes(dir: &std::path::Path) -> usize {
     let ourselves = std::process::id().to_string();
     let mut others = 0;
@@ -1273,11 +1284,10 @@ fn count_active_processes(dir: &std::path::Path) -> usize {
         if pid.as_ref() == ourselves {
             continue;
         }
-        let age = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .map(|t| t.elapsed().unwrap_or_default());
-        let recent = age.is_ok_and(|age| age < POOL_ACTIVE);
+        // Before now or, if the clock was set back, after it
+        let distance = |t: SystemTime| t.elapsed().unwrap_or_else(|e| e.duration());
+        let written = entry.metadata().and_then(|m| m.modified());
+        let recent = written.is_ok_and(|t| distance(t) < POOL_ACTIVE);
         // Elsewhere than on Linux there is only the time to go by.
         let alive =
             !cfg!(target_os = "linux") || std::path::Path::new("/proc").join(pid.as_ref()).exists();
@@ -1584,19 +1594,21 @@ mod tests {
             .join(std::os::unix::process::parent_id().to_string());
         std::fs::write(&parent, b"1").unwrap();
         assert_eq!(count_active_processes(dir.path()), 2);
-        let long_ago = SystemTime::now() - 2 * POOL_ACTIVE;
-        let age = |file: &std::path::Path| {
+        let set = |file: &std::path::Path, time: SystemTime| {
             let file = std::fs::File::options().write(true).open(file).unwrap();
-            file.set_modified(long_ago).unwrap();
+            file.set_modified(time).unwrap();
         };
-        age(&parent);
-        assert_eq!(count_active_processes(dir.path()), 1);
+        let long_ago = SystemTime::now() - 2 * POOL_ACTIVE;
+        for time in [long_ago, SystemTime::now() + 100 * POOL_ACTIVE] {
+            set(&parent, time);
+            assert_eq!(count_active_processes(dir.path()), 1);
+        }
         assert!(parent.exists());
         // One that is gone; no process has such a number.
         let gone = dir.path().join("4194999");
         std::fs::write(&gone, b"1").unwrap();
         assert_eq!(count_active_processes(dir.path()), 1);
-        age(&gone);
+        set(&gone, long_ago);
         assert_eq!(count_active_processes(dir.path()), 1);
         assert!(!gone.exists());
     }

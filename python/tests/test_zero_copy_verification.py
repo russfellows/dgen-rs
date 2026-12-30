@@ -195,7 +195,7 @@ def test_streaming_api():
         return True
     else:
         print(f"\n❌ FAIL: Size mismatch ({bytes_read:,} != {TEST_SIZE:,})")
-        return False
+        raise AssertionError(f"{bytes_read:,} bytes instead of {TEST_SIZE:,}")
 
 def main():
     print("=" * 60)

@@ -254,7 +254,10 @@ impl RollingPool {
     fn overwrite(&mut self, size: usize, zeros: usize) -> Bytes {
         // Ours goes first, or the buffer would still be in use.
         self.data = Bytes::new();
-        if Arc::get_mut(&mut self.block).is_none_or(|block| block.room() < size) {
+        // Nor one much larger than the window, which would keep all of it alive.
+        let largest = 2 * size.next_multiple_of(WINDOW_ALIGN);
+        let fits = |block: &mut Block| (size..=largest).contains(&block.room());
+        if !Arc::get_mut(&mut self.block).is_some_and(fits) {
             self.block = Arc::new(Block::new(size));
         }
         let block = Arc::get_mut(&mut self.block).expect("nobody else has it");
@@ -319,6 +322,14 @@ mod tests {
             assert!(held.iter().all(|(window, content)| window == content));
         }
         assert_eq!(RollingPool::new(1, 2).next_slice(1).len(), 1);
+    }
+
+    #[test]
+    fn a_small_window_does_not_keep_a_large_buffer_alive() {
+        let mut pool = RollingPool::new(1, 2);
+        drop(pool.next_slice(BLOCK_SIZE));
+        let _held = pool.next_slice(100);
+        assert_eq!(pool.block.room(), WINDOW_ALIGN);
     }
 
     #[test]

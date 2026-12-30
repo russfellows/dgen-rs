@@ -146,6 +146,30 @@ See [API Usage](#api-usage) below for detailed options on each pattern.
 
 Three patterns cover the main scaling scenarios. Choose based on object size and concurrency.
 
+### Choosing the Call Size
+
+The call size is the size of the buffer that you pass to `fill_chunk()` (in Rust, the length of the slice). There is no other setting:
+
+```python
+buf = bytearray(4 * 1024**2)     # calls of 4 MiB
+buf = bytearray(64 * 1024**2)    # calls of 64 MiB
+gen.fill_chunk(buf)              # fills the whole buffer
+```
+
+| | Below 32 MiB | 32 MiB and more |
+|---|---|---|
+| Threads | only the calling thread | up to 32, shared with other busy processes |
+| Where the data ends up | usually still in the caches | mostly in main memory |
+| Best for | many processes or threads | one or a few processes |
+
+- **One or a few processes:** use 64 MiB or more.
+- **Many processes, such as data loaders or MPI ranks:** use about 4 MiB.
+- `gen.chunk_size` is 32 MiB unless you set it. That suits a single process, but not many at once.
+- The call size does not change the data: the same seed gives the same bytes. Each caller needs memory for a buffer of that size.
+
+With 1 process, calls of 64 MiB are 4× as fast as calls of 4 MiB; with 64 processes, calls of 4 MiB are up to 3.6× as fast. See
+[Many Processes at Once](#many-processes-at-once--v040) for the measurements.
+
 ### Pattern 1 — Streaming: one process, several threads (`Generator + fill_chunk`)
 
 One `Generator` per process with `max_threads=None`. The global Rayon pool parallelises
@@ -453,7 +477,8 @@ for the complete multi-process implementation.
 Total speed of 1 to 64 processes that each overwrite a buffer of their own with `fill_chunk()`, with default settings. Averages of
 three runs, incompressible data.
 
-**Which call size is faster? (v0.4.0)** Few processes gain from large calls, many from small ones. The faster one is in bold.
+**Which call size is faster? (v0.4.0)** Few processes gain from large calls, many from small ones. The faster one is in bold. See also
+[Choosing the Call Size](#choosing-the-call-size).
 
 Large server (576 CPUs): large calls up to 16 processes, small calls from 32.
 

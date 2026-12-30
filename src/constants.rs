@@ -50,3 +50,9 @@ pub const POOL_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The kernel's large pages. Large new buffers ask for them.
 pub const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Data goes past the caches if one call writes more than so many times one level 3 cache, ...
+pub const STREAM_ABOVE_ONE_CACHE: usize = 3;
+
+/// ... or all processes together write more than so many times all of them.
+pub const STREAM_ABOVE_ALL_CACHES: usize = 2;

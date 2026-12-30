@@ -16,6 +16,7 @@
 //! scrambled before the streams' states are drawn from it: without that, seeds that differ by SplitMix64's own
 //! increment would share streams, and buffers written one after another would repeat each other's numbers.
 
+use crate::cache;
 use crate::constants::{COMPRESSION_PIECE as PIECE, FILL_LANES as LANES};
 use std::mem::MaybeUninit;
 
@@ -219,16 +220,23 @@ fn versions() -> impl Iterator<Item = Version> {
     vector.into_iter().flatten().chain([PLAIN])
 }
 
-/// Write the bytes `skip..skip + out.len()` of the stream of `seed`. Every byte of `out` is written.
-pub(crate) fn fill_uninit(out: &mut [MaybeUninit<u8>], seed: u64, skip: usize) {
+/// Write the bytes `skip..skip + out.len()` of the stream of `seed`. Every byte of `out` is written, with `past_cache` as
+/// [`cache`] describes.
+pub(crate) fn fill_uninit(out: &mut [MaybeUninit<u8>], seed: u64, skip: usize, past_cache: bool) {
     let best = versions().next().expect("the plain one");
     // SAFETY: the CPU can run it.
-    unsafe { fill_with(best, out, seed, skip) }
+    unsafe { fill_with(best, out, seed, skip, past_cache) }
 }
 
 /// # Safety
 /// The CPU can run `version`.
-unsafe fn fill_with(version: Version, out: &mut [MaybeUninit<u8>], seed: u64, skip: usize) {
+unsafe fn fill_with(
+    version: Version,
+    out: &mut [MaybeUninit<u8>],
+    seed: u64,
+    skip: usize,
+    past_cache: bool,
+) {
     let mut streams = Streams::new(seed);
     // SAFETY: nothing is stored.
     unsafe { (version.pass)(&mut streams, std::ptr::null_mut(), skip / STEP) };
@@ -243,8 +251,20 @@ unsafe fn fill_with(version: Version, out: &mut [MaybeUninit<u8>], seed: u64, sk
     if head > 0 {
         first.copy_from_slice(&bytes_of(streams.step())[used..used + head]);
     }
-    // SAFETY: the CPU can run it.
-    unsafe { write_next(version, &mut streams, rest) };
+    if past_cache {
+        // By way of a small buffer, which stays in the fastest cache. PIECE is a whole number of steps.
+        let mut buffer = [MaybeUninit::uninit(); PIECE];
+        for part in rest.chunks_mut(PIECE) {
+            let made = &mut buffer[..part.len()];
+            // SAFETY: the CPU can run it.
+            unsafe { write_next(version, &mut streams, made) };
+            cache::copy_past_cache(part, made);
+        }
+        cache::finish();
+    } else {
+        // SAFETY: the CPU can run it.
+        unsafe { write_next(version, &mut streams, rest) };
+    }
 }
 
 /// Write the next numbers of the streams. The rest of a last step that is not used up is lost.
@@ -273,10 +293,11 @@ pub(crate) fn fill_compressible(
     offset: usize,
     len: usize,
     ratio: usize,
+    past_cache: bool,
 ) {
     let best = versions().next().expect("the plain one");
     // SAFETY: the CPU can run it.
-    unsafe { fill_compressible_with(best, out, seed, offset, len, ratio) }
+    unsafe { fill_compressible_with(best, out, seed, offset, len, ratio, past_cache) }
 }
 
 /// # Safety
@@ -288,6 +309,7 @@ unsafe fn fill_compressible_with(
     offset: usize,
     len: usize,
     ratio: usize,
+    past_cache: bool,
 ) {
     let mut streams = Streams::new(seed);
     // Each piece begins with a new step.
@@ -309,15 +331,23 @@ unsafe fn fill_compressible_with(
             unsafe { write_next(version, &mut streams, first) };
             zeros.fill(MaybeUninit::new(0));
         };
-        if n == piece_len {
+        if n == piece_len && !past_cache {
             write(part);
         } else {
             let mut piece = [MaybeUninit::uninit(); PIECE];
             write(&mut piece[..piece_len]);
-            part.copy_from_slice(&piece[within..within + n]);
+            let made = &piece[within..within + n];
+            if past_cache {
+                cache::copy_past_cache(part, made);
+            } else {
+                part.copy_from_slice(made);
+            }
         }
         at += n;
         rest = later;
+    }
+    if past_cache {
+        cache::finish();
     }
 }
 
@@ -339,7 +369,7 @@ pub(crate) fn as_uninit(buf: &mut [u8]) -> &mut [MaybeUninit<u8>] {
 /// }
 /// ```
 pub fn fill_random(buf: &mut [u8], seed: u64) {
-    fill_uninit(as_uninit(buf), seed, 0);
+    fill_uninit(as_uninit(buf), seed, 0, false);
 }
 
 #[cfg(test)]
@@ -365,14 +395,20 @@ mod tests {
             const SKIP: usize = 3 * STEP + 5;
             let mut expected = vec![0u8; len];
             // SAFETY: any CPU can run it.
-            unsafe { fill_with(PLAIN, as_uninit(&mut expected), 42, SKIP) };
+            unsafe { fill_with(PLAIN, as_uninit(&mut expected), 42, SKIP, false) };
             for (n, version) in versions().enumerate() {
                 // A byte that is not written keeps what was there: 0x00 in one buffer, 0xFF in the other.
                 for before in [0x00, 0xFF] {
-                    let mut v = vec![before; len];
-                    // SAFETY: `versions` gives only those that this CPU can run.
-                    unsafe { fill_with(version, as_uninit(&mut v), 42, SKIP) };
-                    assert!(v == expected, "version {n}, {len} bytes over {before:#x}");
+                    for past_cache in [false, true] {
+                        let mut v = vec![before; len];
+                        let out = as_uninit(&mut v);
+                        // SAFETY: `versions` gives only those that this CPU can run.
+                        unsafe { fill_with(version, out, 42, SKIP, past_cache) };
+                        assert!(
+                            v == expected,
+                            "version {n}, {len} bytes over {before:#x}, past the cache: {past_cache}"
+                        );
+                    }
                 }
             }
         }
@@ -383,7 +419,7 @@ mod tests {
         for len in [1, 100, PIECE, PIECE + 1, 5 * PIECE + 700] {
             for ratio in [2, 3, 5, 10_000] {
                 let mut whole = vec![0xFFu8; len];
-                fill_compressible(as_uninit(&mut whole), 9, 0, len, ratio);
+                fill_compressible(as_uninit(&mut whole), 9, 0, len, ratio, false);
                 for piece in whole.chunks(PIECE) {
                     let random = piece.len().div_ceil(ratio);
                     assert!(piece[random..].iter().all(|b| *b == 0), "{len}, {ratio}");
@@ -395,12 +431,15 @@ mod tests {
                                 continue;
                             }
                             let n = n.min(len - offset);
-                            for before in [0x00, 0xFF] {
+                            for (before, past_cache) in [(0x00, false), (0xFF, false), (0xFF, true)]
+                            {
                                 let mut v = vec![before; n];
                                 let out = as_uninit(&mut v);
                                 // SAFETY: `versions` gives only those that this CPU can run.
                                 unsafe {
-                                    fill_compressible_with(version, out, 9, offset, len, ratio)
+                                    fill_compressible_with(
+                                        version, out, 9, offset, len, ratio, past_cache,
+                                    )
                                 };
                                 assert!(
                                     v == whole[offset..offset + n],
@@ -441,7 +480,7 @@ mod tests {
             for len in [0, 1, 5, 64, 100, 5000] {
                 let len = len.min(5000 - skip);
                 let mut v = vec![0u8; len];
-                fill_uninit(as_uninit(&mut v), 3, skip);
+                fill_uninit(as_uninit(&mut v), 3, skip, false);
                 assert!(v == whole[skip..skip + len], "{len} bytes from {skip}");
             }
         }

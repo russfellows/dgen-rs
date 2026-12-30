@@ -11,6 +11,7 @@ use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::cache;
 use crate::constants::*;
 use crate::fill::{as_uninit, fill_compressible, fill_uninit, scramble};
 use std::mem::MaybeUninit;
@@ -437,7 +438,7 @@ pub fn generate_data(config: GeneratorConfig) -> DataBuffer {
 
     let block = |(i, chunk): (usize, &mut [MaybeUninit<u8>])| {
         let (ub, len) = (i % unique_blocks, chunk.len());
-        fill_block_piece(chunk, len, 0, ub, compress_factor, call_entropy);
+        fill_block_piece(chunk, len, 0, ub, compress_factor, call_entropy, false);
     };
 
     // Little data, for no node in particular: the calling thread does it, with or without NUMA support. It is done sooner
@@ -720,6 +721,8 @@ fn fresh_blocks(
 ///
 /// `ub` is the number of the unique block: blocks with the same number and `seed_base` are identical (deduplication). The seed
 /// of the block is the scrambled `seed_base` plus `ub`, so objects with neighbouring seeds have no block in common.
+///
+/// `past_cache`: whether the data as a whole is too large for the caches (see `cache`).
 pub(crate) fn fill_block_piece(
     out: &mut [MaybeUninit<u8>],
     block_len: usize,
@@ -727,20 +730,21 @@ pub(crate) fn fill_block_piece(
     ub: usize,
     compress: usize,
     seed_base: u64,
+    past_cache: bool,
 ) {
     debug_assert!(offset + out.len() <= block_len);
     let seed = scramble(seed_base).wrapping_add(ub as u64);
     if compress > 1 {
-        fill_compressible(out, seed, offset, block_len, compress);
+        fill_compressible(out, seed, offset, block_len, compress, past_cache);
     } else {
-        fill_uninit(out, seed, offset);
+        fill_uninit(out, seed, offset, past_cache);
     }
 }
 
 /// Write a whole block that does not compress.
 fn fill_block(out: &mut [u8], ub: usize, seed_base: u64) {
     let len = out.len();
-    fill_block_piece(as_uninit(out), len, 0, ub, 1, seed_base);
+    fill_block_piece(as_uninit(out), len, 0, ub, 1, seed_base, false);
 }
 
 /// Generate per-call entropy from time + urandom
@@ -1108,6 +1112,8 @@ fn pin_thread_to_cores(core_ids: &[usize]) {
 struct OwnPool {
     pool: Arc<rayon::ThreadPool>,
     threads: usize,
+    /// Processes that use the library, this one included
+    processes: usize,
     process: u32,
     checked: Instant,
 }
@@ -1123,6 +1129,11 @@ static GLOBAL_POOL: Mutex<Option<OwnPool>> = Mutex::new(None);
 /// A process that was forked from one with a pool has none of its threads, and gets a pool of its own. (Not covered: a fork in the
 /// very moment in which another thread is in this function.)
 pub fn global_pool() -> Arc<rayon::ThreadPool> {
+    own_pool().0
+}
+
+/// The pool, and the number of processes that use the library.
+fn own_pool() -> (Arc<rayon::ThreadPool>, usize) {
     let mut current = GLOBAL_POOL.lock().unwrap_or_else(|e| e.into_inner());
     let process = std::process::id();
     if current.as_ref().is_some_and(|own| own.process != process) {
@@ -1130,18 +1141,20 @@ pub fn global_pool() -> Arc<rayon::ThreadPool> {
         std::mem::forget(current.take());
     }
     if let Some(own) = current.as_mut() {
-        if own.checked.elapsed() < POOL_RECHECK {
-            return Arc::clone(&own.pool);
+        let recent = own.checked.elapsed() < POOL_RECHECK;
+        if !recent {
+            own.checked = Instant::now();
+            own.processes = count_sibling_processes().max(1);
         }
-        own.checked = Instant::now();
-        if compute_pool_size() == own.threads {
-            return Arc::clone(&own.pool);
+        if recent || compute_pool_size(own.processes) == own.threads {
+            return (Arc::clone(&own.pool), own.processes);
         }
     } else {
         // Before the others are counted.
         register_pid_file();
     }
-    let threads = compute_pool_size();
+    let processes = count_sibling_processes().max(1);
+    let threads = compute_pool_size(processes);
     tracing::info!("dgen-data: global Rayon pool with {threads} threads");
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
@@ -1151,10 +1164,11 @@ pub fn global_pool() -> Arc<rayon::ThreadPool> {
     *current = Some(OwnPool {
         pool: Arc::clone(&pool),
         threads,
+        processes,
         process,
         checked: Instant::now(),
     });
-    pool
+    (pool, processes)
 }
 
 /// The share of a process of the threads that are of use, when so many processes use the library. The memory is what they share, and
@@ -1169,7 +1183,7 @@ fn threads_for(cpus: usize, processes: usize) -> usize {
 }
 
 /// Compute how many threads the global pool should use.
-fn compute_pool_size() -> usize {
+fn compute_pool_size(siblings: usize) -> usize {
     // 1. Explicit override via DGEN_THREADS
     if let Ok(v) = std::env::var("DGEN_THREADS") {
         if let Ok(n) = v.trim().parse::<usize>() {
@@ -1192,7 +1206,6 @@ fn compute_pool_size() -> usize {
 
     // 3+4. CPU affinity ÷ sibling processes
     let affinity = get_affinity_cpu_count();
-    let siblings = count_sibling_processes().max(1);
     let n = threads_for(affinity, siblings);
     if siblings > 1 {
         tracing::info!(
@@ -1426,14 +1439,20 @@ impl DataGenerator {
         let start = self.current_pos;
         let first_len = (block_size - start % block_size).min(to_write);
         let (first, rest) = as_uninit(chunk).split_at_mut(first_len);
-        self.fill_piece(first, start);
-        let piece = |(i, piece): (usize, &mut [MaybeUninit<u8>])| {
-            self.fill_piece(piece, start + first_len + i * block_size);
-        };
+        self.fill_piece(first, start, false);
+        let at = |i: usize| start + first_len + i * block_size;
         if parallel {
-            global_pool().install(|| rest.par_chunks_mut(block_size).enumerate().for_each(piece));
+            let (pool, processes) = own_pool();
+            let past_cache = cache::too_large(to_write, processes);
+            pool.install(|| {
+                rest.par_chunks_mut(block_size)
+                    .enumerate()
+                    .for_each(|(i, piece)| self.fill_piece(piece, at(i), past_cache))
+            });
         } else {
-            rest.chunks_mut(block_size).enumerate().for_each(piece);
+            for (i, piece) in rest.chunks_mut(block_size).enumerate() {
+                self.fill_piece(piece, at(i), false);
+            }
         }
 
         self.current_pos += to_write;
@@ -1441,7 +1460,7 @@ impl DataGenerator {
     }
 
     /// Write the bytes of the stream from `at` on. They must lie in one block.
-    fn fill_piece(&self, out: &mut [MaybeUninit<u8>], at: usize) {
+    fn fill_piece(&self, out: &mut [MaybeUninit<u8>], at: usize, past_cache: bool) {
         // The epoch restarts at every set_seed(), so that a stripe has the same bytes wherever in the stream it is. Blocks
         // with the same `ub` within an epoch are identical (deduplication).
         let ub =
@@ -1450,7 +1469,15 @@ impl DataGenerator {
         // The last block, or the only one, may be shorter.
         let block_len = self.block_size.min(self.total_size - (at - offset));
         let compress = self.compress_factor.max(1);
-        fill_block_piece(out, block_len, offset, ub, compress, self.call_entropy);
+        fill_block_piece(
+            out,
+            block_len,
+            offset,
+            ub,
+            compress,
+            self.call_entropy,
+            past_cache,
+        );
     }
 
     /// Reset generator to start

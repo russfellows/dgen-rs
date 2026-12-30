@@ -102,7 +102,7 @@ impl Block {
         let bytes = unsafe {
             std::slice::from_raw_parts_mut(self.pages.as_mut_ptr().cast::<MaybeUninit<u8>>(), size)
         };
-        fill_block_piece(bytes, size, 0, 0, compress, seed);
+        fill_block_piece(bytes, size, 0, 0, compress, seed, false);
         self.written = size;
     }
 }

@@ -24,6 +24,9 @@ All notable changes to dgen-rs/dgen-py will be documented in this file.
   library share them (at least 2 each). They are counted again every second, not only at the start. (Not so for `generate_data` in builds with `numa`,
   which pins a thread to each CPU.) More are slower: a `fill_chunk` of
   32 MiB goes from 29 GB/s to 137 on a machine with 576 CPUs, and from 40 to 99 on one with 96.
+- **`fill_chunk` writes data that is too large for the caches past them** (streaming stores), if one call is larger than three
+  level 3 caches, or if all processes together write more than twice what the caches hold.
+  On a machine with 576 CPUs one process goes from 65 to 380 GB/s in calls of 512 MiB, and 64 processes from 465 to 796 in calls of 64 MiB.
 - Large new buffers (32 MiB and more) ask the kernel for large pages.
 - A generator for a very long stream no longer makes a table of all its blocks first (8 GB of memory for a stream of 1 PB).
 - Seeds are scrambled before use: buffers and objects whose seeds are counted up, or spread with a constant, share no data.

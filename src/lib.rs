@@ -28,6 +28,7 @@
 //! ```
 
 // Core modules
+mod cache;
 pub mod constants;
 pub mod fill;
 pub mod generator;

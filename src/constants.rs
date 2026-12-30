@@ -48,6 +48,9 @@ pub const POOL_THREADS_MIN: usize = 2;
 /// How often a process looks how many others there are
 pub const POOL_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// A process that made no large call for so long does not count for the others
+pub const POOL_ACTIVE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// The kernel's large pages. Large new buffers ask for them.
 pub const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 

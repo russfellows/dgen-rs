@@ -393,7 +393,8 @@ by all callers.
 3. `cpu_affinity ÷ live_sibling_dgen_processes` — PID files in `/tmp/dgen-<uid>/`
 4. Total logical CPUs (fallback)
 
-With 3 and 4 all processes together use at most 32 threads (v0.4.0), but at least 2 each, and they are counted again every second:
+With 3 and 4 all processes that make large calls at the time share 32 threads (v0.4.0), but have at least 2 each. They are counted
+again every second:
 more threads are slower, also on machines with hundreds of CPUs. A call for less than 32 MiB is
 done by the calling thread alone, at some 25 to 45 GB/s.
 

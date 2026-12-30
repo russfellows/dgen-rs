@@ -1092,18 +1092,17 @@ fn pin_thread_to_cores(core_ids: &[usize]) {
 //     2. RAYON_NUM_THREADS env var — standard Rayon convention
 //     3. CPU affinity mask — respects taskset / Docker --cpuset-cpus / cgroups
 //        (get_affinity_cpu_count() reads /proc/self/status on Linux)
-//     4. PID-file sibling count — counts live dgen processes in /tmp/dgen-<uid>/
+//     4. PID-file sibling count — counts active dgen processes in /tmp/dgen-<uid>/
 //        and divides the affinity CPU count accordingly
 //     5. Total system CPU count as final fallback
 //   With 3 to 5 all processes together get POOL_THREADS_MAX threads, but each at least POOL_THREADS_MIN: more are slower, on any
 //   machine, since the memory is the limit.
 //
 // PID-FILE DESIGN:
-//   On first DataGenerator::new(), we write /tmp/dgen-<euid>/<pid>.
-//   We count all files whose name-as-pid still has a live /proc/<pid>/ entry.
-//   Stale files (crashed processes) are automatically ignored.
-//   On clean exit (Drop or atexit) the file is removed.
-//   Two processes racing at startup both see n=1 briefly, and correct it a second later (POOL_RECHECK).
+//   A process that makes large calls writes /tmp/dgen-<euid>/<pid> once a second (POOL_RECHECK), and counts the files of live
+//   processes that are not older than POOL_ACTIVE. So one that has become idle stops counting. Files of processes that are gone
+//   are removed by the others.
+//   Two processes racing at startup both see n=1 briefly, and correct it a second later.
 //
 // EXAMPLE: 8 Python DLIO processes on a host with 64 CPUs or more, no affinity set: the first has 32 threads, and within a second
 // of the start of the last all have 4.
@@ -1134,6 +1133,7 @@ pub fn global_pool() -> Arc<rayon::ThreadPool> {
 
 /// The pool, and the number of processes that use the library.
 fn own_pool() -> (Arc<rayon::ThreadPool>, usize) {
+    let dir = pid_dir();
     let mut current = GLOBAL_POOL.lock().unwrap_or_else(|e| e.into_inner());
     let process = std::process::id();
     if current.as_ref().is_some_and(|own| own.process != process) {
@@ -1144,23 +1144,32 @@ fn own_pool() -> (Arc<rayon::ThreadPool>, usize) {
         let recent = own.checked.elapsed() < POOL_RECHECK;
         if !recent {
             own.checked = Instant::now();
-            own.processes = count_sibling_processes().max(1);
+            show_that_we_are_active(&dir);
+            own.processes = count_active_processes(&dir);
         }
         if recent || compute_pool_size(own.processes) == own.threads {
             return (Arc::clone(&own.pool), own.processes);
         }
     } else {
-        // Before the others are counted.
-        register_pid_file();
+        show_that_we_are_active(&dir);
     }
-    let processes = count_sibling_processes().max(1);
+    let processes = count_active_processes(&dir);
     let threads = compute_pool_size(processes);
     tracing::info!("dgen-data: global Rayon pool with {threads} threads");
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .expect("failed to build dgen-data global Rayon pool");
-    let pool = Arc::new(pool);
+    let pool = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+        Ok(pool) => Arc::new(pool),
+        Err(e) => {
+            // This process may have no more threads. Then the pool it has must do.
+            let own = current
+                .as_ref()
+                .unwrap_or_else(|| panic!("failed to build dgen-data global Rayon pool: {e}"));
+            tracing::warn!(
+                "dgen-data: still {} threads and not {threads}: {e}",
+                own.threads
+            );
+            return (Arc::clone(&own.pool), own.processes);
+        }
+    };
     *current = Some(OwnPool {
         pool: Arc::clone(&pool),
         threads,
@@ -1172,14 +1181,11 @@ fn own_pool() -> (Arc<rayon::ThreadPool>, usize) {
 }
 
 /// The share of a process of the threads that are of use, when so many processes use the library. The memory is what they share, and
-/// all together they use it best with POOL_THREADS_MAX threads, but none with less than POOL_THREADS_MIN. Never more than its share
-/// of the CPUs.
+/// all together they use it best with POOL_THREADS_MAX threads, or one for each CPU if that is fewer. But none has less than
+/// POOL_THREADS_MIN, if it may use so many CPUs.
 fn threads_for(cpus: usize, processes: usize) -> usize {
-    let processes = processes.max(1);
-    (POOL_THREADS_MAX / processes)
-        .max(POOL_THREADS_MIN)
-        .min(cpus / processes)
-        .max(1)
+    let share = POOL_THREADS_MAX.min(cpus) / processes.max(1);
+    share.max(POOL_THREADS_MIN).min(cpus).max(1)
 }
 
 /// Compute how many threads the global pool should use.
@@ -1249,62 +1255,40 @@ fn pid_dir_uid() -> String {
         .collect()
 }
 
-/// Write /tmp/dgen-<uid>/<pid> and schedule its removal on process exit.
-fn register_pid_file() {
-    let dir = pid_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return; // tmpfs not writable — silently skip
-    }
-    let path = dir.join(std::process::id().to_string());
-    let _ = std::fs::write(&path, b"");
-
-    // Schedule removal via a background thread that parks until program exit.
-    // We use a plain thread with a channel rather than std::panic::catch_unwind
-    // or atexit C-FFI to keep the code simple and safe.
-    let path_clone = path.clone();
-    std::thread::spawn(move || {
-        // Park indefinitely; the OS will deliver SIGTERM/SIGKILL at process exit,
-        // but for clean shutdowns the thread gets unparked by the Drop below.
-        // For crashed processes the file simply stays; count_sibling_processes()
-        // filters those out via /proc/<pid>/ liveness check.
-        std::thread::park();
-        let _ = std::fs::remove_file(&path_clone);
-    });
+/// Say that this process is using the library now: its file in `dir` gets the present time.
+fn show_that_we_are_active(dir: &std::path::Path) {
+    // Where that is not possible every process believes it is alone.
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(std::process::id().to_string()), b"1");
 }
 
-/// Count how many other dgen processes are currently running.
-/// Returns 1 (just us) when the pid directory is not usable.
-fn count_sibling_processes() -> usize {
-    let dir = pid_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return 1;
-    };
-    let our_pid = std::process::id().to_string();
-    let mut live = 0usize;
-    for entry in entries.flatten() {
+/// Count the processes that are using the library now, this one included: those whose files in `dir` are recent. One that made a large
+/// call some time ago and does something else since takes nothing from the others.
+fn count_active_processes(dir: &std::path::Path) -> usize {
+    let ourselves = std::process::id().to_string();
+    let mut others = 0;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let pid_str = name.to_string_lossy();
-        if pid_str.as_ref() == our_pid {
-            live += 1; // count ourselves
+        let pid = name.to_string_lossy();
+        if pid.as_ref() == ourselves {
             continue;
         }
-        // Check liveness: /proc/<pid>/ must exist (Linux) or kill -0 succeeds.
-        #[cfg(target_os = "linux")]
-        {
-            if std::path::Path::new(&format!("/proc/{}/", pid_str)).exists() {
-                live += 1;
-            } else {
-                // Stale file — remove opportunistically
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            // Non-Linux: can't check /proc; count all files conservatively
-            live += 1;
+        let age = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed().unwrap_or_default());
+        let recent = age.is_ok_and(|age| age < POOL_ACTIVE);
+        // Elsewhere than on Linux there is only the time to go by.
+        let alive =
+            !cfg!(target_os = "linux") || std::path::Path::new("/proc").join(pid.as_ref()).exists();
+        if recent && alive {
+            others += 1;
+        } else if !recent && !alive {
+            // Nobody else would remove it.
+            let _ = std::fs::remove_file(entry.path());
         }
     }
-    live.max(1)
+    others + 1
 }
 
 // =============================================================================
@@ -1589,12 +1573,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_processes_that_are_active_now_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(count_active_processes(&dir.path().join("none")), 1);
+        show_that_we_are_active(dir.path());
+        assert_eq!(count_active_processes(dir.path()), 1);
+        // A process that surely lives: the one that started this one.
+        let parent = dir
+            .path()
+            .join(std::os::unix::process::parent_id().to_string());
+        std::fs::write(&parent, b"1").unwrap();
+        assert_eq!(count_active_processes(dir.path()), 2);
+        let long_ago = SystemTime::now() - 2 * POOL_ACTIVE;
+        let age = |file: &std::path::Path| {
+            let file = std::fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(long_ago).unwrap();
+        };
+        age(&parent);
+        assert_eq!(count_active_processes(dir.path()), 1);
+        assert!(parent.exists());
+        // One that is gone; no process has such a number.
+        let gone = dir.path().join("4194999");
+        std::fs::write(&gone, b"1").unwrap();
+        assert_eq!(count_active_processes(dir.path()), 1);
+        age(&gone);
+        assert_eq!(count_active_processes(dir.path()), 1);
+        assert!(!gone.exists());
+    }
+
+    #[test]
     fn the_pool_suits_machines_of_any_size() {
         for (cpus, processes, threads) in [
             (1, 1, 1),
             (8, 1, 8),
             (8, 4, 2),
-            (4, 8, 1),
+            (4, 8, 2),
+            (1, 8, 1),
+            (96, 200, 2),
             (64, 8, 4),
             (576, 2, 16),
             (576, 16, 2),

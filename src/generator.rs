@@ -6,13 +6,14 @@
 //!
 //! Ported from s3dlio/src/data_gen_alt.rs with NUMA optimizations
 
-use rand::{RngCore, SeedableRng};
-use rand_xoshiro::Xoshiro256PlusPlus;
+use rand::RngCore;
 use rayon::prelude::*;
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::constants::*;
+use crate::fill::{as_uninit, fill_uninit};
+use std::mem::MaybeUninit;
 
 #[cfg(feature = "numa")]
 use crate::numa::NumaTopology;
@@ -483,9 +484,6 @@ pub fn generate_data(config: GeneratorConfig) -> DataBuffer {
         DataBuffer::Uma(vec![0u8; total_size])
     };
 
-    #[cfg(not(feature = "numa"))]
-    let mut data_buffer = DataBuffer::Uma(vec![0u8; total_size]);
-
     // NUMA optimization check
     #[cfg(feature = "numa")]
     let numa_topology = if config.numa_mode != NumaMode::Disabled {
@@ -621,14 +619,6 @@ pub fn generate_data(config: GeneratorConfig) -> DataBuffer {
             .expect("Failed to create thread pool")
     };
 
-    // Non-NUMA path: use the global Rayon pool directly (no per-call pool creation).
-    // The global pool is initialised once by Rayon on first use and reused for the
-    // lifetime of the process.  Rayon's work-stealing scheduler only spawns as many
-    // parallel tasks as there are chunks, so on a 256-core machine generating an
-    // 8 MiB object (2 × 4 MiB blocks) only 2 cores are used — no waste.
-    #[cfg(not(feature = "numa"))]
-    let _ = num_threads; // consumed by NUMA path only
-
     // First-touch memory initialization for NUMA locality
     // Only beneficial on true NUMA systems (>1 node)
     // On UMA systems, this just adds overhead
@@ -660,39 +650,42 @@ pub fn generate_data(config: GeneratorConfig) -> DataBuffer {
     // NUMA path: use the custom thread-pinned pool built above.
     #[cfg(all(feature = "numa", feature = "thread-pinning"))]
     pool.install(|| {
-        let data = data_buffer.as_mut_slice();
-        data.par_chunks_mut(effective_block_size)
+        data_buffer
+            .as_mut_slice()
+            .par_chunks_mut(effective_block_size)
             .enumerate()
             .for_each(|(i, chunk)| {
                 let ub = i % unique_blocks;
-                tracing::trace!("Filling block {} (unique block {})", i, ub);
-                fill_block(
-                    chunk,
-                    ub,
-                    copy_lens[ub].min(chunk.len()),
-                    ub as u64, // seed from unique-block index so duplicate blocks are identical
-                    call_entropy,
-                );
+                let copy_len = copy_lens[ub].min(chunk.len());
+                fill_block(chunk, ub, copy_len, call_entropy);
             });
     });
 
-    // Non-NUMA path: use the global Rayon pool (no per-call allocation).
+    // Without NUMA support: straight into fresh memory that is not zeroed first. The calling thread does it alone unless
+    // there is enough to do for several (see PARALLEL_MIN_BYTES); then the global Rayon pool helps.
     #[cfg(not(all(feature = "numa", feature = "thread-pinning")))]
-    data_buffer
-        .as_mut_slice()
-        .par_chunks_mut(effective_block_size)
-        .enumerate()
-        .for_each(|(i, chunk)| {
-            let ub = i % unique_blocks;
-            tracing::trace!("Filling block {} (unique block {})", i, ub);
-            fill_block(
-                chunk,
-                ub,
-                copy_lens[ub].min(chunk.len()),
-                ub as u64, // seed from unique-block index so duplicate blocks are identical
-                call_entropy,
-            );
-        });
+    let mut data_buffer = {
+        let mut fresh = Vec::<u8>::with_capacity(total_size);
+        let block = |(i, chunk): (usize, &mut [MaybeUninit<u8>])| {
+            let (ub, len) = (i % unique_blocks, chunk.len());
+            fill_block_piece(chunk, len, 0, ub, copy_lens[ub].min(len), call_entropy);
+        };
+        let space = &mut fresh.spare_capacity_mut()[..total_size];
+        if num_threads > 1 && total_size >= PARALLEL_MIN_BYTES {
+            space
+                .par_chunks_mut(effective_block_size)
+                .enumerate()
+                .for_each(block);
+        } else {
+            space
+                .chunks_mut(effective_block_size)
+                .enumerate()
+                .for_each(block);
+        }
+        // SAFETY: the chunks cover all `total_size` bytes, and every byte of a chunk was written.
+        unsafe { fresh.set_len(total_size) };
+        DataBuffer::Uma(fresh)
+    };
 
     tracing::debug!(
         "Parallel generation complete, truncating to {} bytes (requested {})",
@@ -708,96 +701,36 @@ pub fn generate_data(config: GeneratorConfig) -> DataBuffer {
     data_buffer
 }
 
-/// Fill a single block with controlled compression
+/// Write one piece of a block: its bytes `offset..offset + out.len()`.
 ///
-/// # Algorithm (OPTIMIZED January 2026)
+/// The block is `block_len` bytes long. Its first `block_len - copy_len` bytes are random, the last `copy_len` are zeros,
+/// which compress away. The bytes depend on the block's place, never on how the block is cut into pieces, and they are
+/// written straight into `out`: there is no temporary block.
 ///
-/// **NEW METHOD (Current)**: Zero-fill for compression
-/// 1. Fill incompressible portion with Xoshiro256++ keystream (high-entropy random data)
-/// 2. Fill compressible portion with zeros (memset - extremely fast)
-///
-/// **OLD METHOD (Before Jan 2026)**: Back-reference approach
-/// - Filled entire block with RNG data
-/// - Created back-references using copy_within() in 64-256 byte chunks
-/// - SLOW: Required 2x memory traffic (write all, then copy 50% for 2:1 compression)
-/// - Example: 1 MB block @ 2:1 ratio = 1 MB RNG write + 512 KB of copy_within operations
-///
-/// **WHY CHANGED**:
-/// - Testing showed significant slowdown with compression enabled (1-4 GB/s vs 15 GB/s)
-/// - Back-references created small, inefficient memory copies
-/// - Zero-fill approach matches DLIO benchmark methodology
-/// - Much faster: memset is highly optimized (often CPU instruction or libc fast path)
-///
-/// **PERFORMANCE COMPARISON**:
-/// - Incompressible (copy_len=0): ~15 GB/s per core (both methods identical)
-/// - 2:1 compression (copy_len=50%): OLD ~2-4 GB/s, NEW ~10-12 GB/s (estimated)
-///
-/// # Parameters
-/// - `out`: Output buffer (BLOCK_SIZE bytes)
-/// - `unique_block_idx`: Index of unique block (for RNG seeding)
-/// - `copy_len`: Target bytes to make compressible (filled with zeros)
-/// - `block_sequence`: Sequential block number for RNG derivation
-/// - `seed_base`: Base seed for this generation session
-fn fill_block(
-    out: &mut [u8],
-    unique_block_idx: usize,
+/// `ub` is the number of the unique block, and with `seed_base` its seed: blocks with the same number are identical
+/// (deduplication).
+fn fill_block_piece(
+    out: &mut [MaybeUninit<u8>],
+    block_len: usize,
+    offset: usize,
+    ub: usize,
     copy_len: usize,
-    block_sequence: u64,
     seed_base: u64,
 ) {
-    tracing::trace!(
-        "fill_block: idx={}, seq={}, copy_len={}, out_len={}",
-        unique_block_idx,
-        block_sequence,
-        copy_len,
-        out.len()
-    );
-
-    // Derive RNG from seed_base + sequential block number
-    // This ensures: same seed_base + same sequence → identical output
-    let seed = seed_base.wrapping_add(block_sequence);
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-
-    // OPTIMIZED COMPRESSION METHOD (January 2026):
-    // For compress_factor N:1 ratio, we want (N-1)/N of the block to be compressible
-    // Example: 2:1 ratio means 50% compressible, 4:1 means 75% compressible
-    //
-    // Strategy: Fill incompressible portion with RNG, compressible portion with zeros
-    // This is MUCH faster than the old back-reference approach
-
-    if copy_len == 0 {
-        // No compression: fill entire block with high-entropy random data
-        tracing::trace!(
-            "Filling {} bytes with RNG keystream (incompressible)",
-            out.len()
-        );
-        rng.fill_bytes(out);
-    } else {
-        // With compression: split between random and zeros
-        let incompressible_len = out.len().saturating_sub(copy_len);
-
-        tracing::trace!(
-            "Filling block: {} bytes random (incompressible) + {} bytes zeros (compressible)",
-            incompressible_len,
-            copy_len
-        );
-
-        // Step 1: Fill incompressible portion with high-entropy keystream
-        if incompressible_len > 0 {
-            rng.fill_bytes(&mut out[..incompressible_len]);
-        }
-
-        // Step 2: Fill compressible portion with zeros (memset - super fast!)
-        // This is typically optimized to a CPU instruction or fast libc call
-        if copy_len > 0 && incompressible_len < out.len() {
-            out[incompressible_len..].fill(0);
-        }
+    debug_assert!(offset + out.len() <= block_len);
+    let random_end = block_len.saturating_sub(copy_len);
+    let random = random_end.saturating_sub(offset).min(out.len());
+    let (random_part, zeros) = out.split_at_mut(random);
+    if !random_part.is_empty() {
+        fill_uninit(random_part, seed_base.wrapping_add(ub as u64), offset);
     }
+    zeros.fill(MaybeUninit::new(0));
+}
 
-    tracing::trace!(
-        "fill_block complete: {} compressible bytes (zeros)",
-        copy_len
-    );
+/// Write a whole block. See [`fill_block_piece`].
+fn fill_block(out: &mut [u8], ub: usize, copy_len: usize, seed_base: u64) {
+    let len = out.len();
+    fill_block_piece(as_uninit(out), len, 0, ub, copy_len, seed_base);
 }
 
 /// Generate per-call entropy from time + urandom
@@ -883,7 +816,7 @@ pub fn fill_uniform_f32(buf: &mut [u8], low: f32, high: f32, config: &GeneratorC
         // Pass 1: raw entropy, reusing the existing engine.
         buf.par_chunks_mut(block_size)
             .enumerate()
-            .for_each(|(i, chunk)| fill_block(chunk, 0, 0, i as u64, call_entropy));
+            .for_each(|(i, chunk)| fill_block(chunk, i, 0, call_entropy));
 
         // Pass 2: bit-mask conversion to uniform [low, high). Byte-array
         // (from_ne_bytes/to_ne_bytes) round-trip, not raw pointer casts —
@@ -1363,9 +1296,6 @@ pub struct DataGenerator {
 impl DataGenerator {
     /// Create new streaming generator
     pub fn new(config: GeneratorConfig) -> Self {
-        // ── Initialise the global Rayon pool (first caller wins, all others share) ──
-        let _pool = global_pool();
-
         // ── Validate and get effective block size (default 4 MB, max 32 MB) ─────
         let block_size = config
             .block_size
@@ -1462,8 +1392,9 @@ impl DataGenerator {
     ///
     /// Returns the number of bytes written. When this returns 0, generation is complete.
     ///
-    /// **Performance**: When buffer contains multiple blocks (>=8 MB), generation is parallelized
-    /// using rayon. Small buffers (<8 MB) use sequential generation to avoid threading overhead.
+    /// **Threads**: the calling thread does it alone, straight into `buf`, unless `buf` has at least
+    /// [`PARALLEL_MIN_BYTES`] and `max_threads` is above 1. A caller that has threads of its own (one for each object it
+    /// writes, say) should set `max_threads: Some(1)` and reuse its buffers.
     pub fn fill_chunk(&mut self, buf: &mut [u8]) -> usize {
         tracing::trace!(
             "fill_chunk called: pos={}/{}, buf_len={}",
@@ -1481,167 +1412,39 @@ impl DataGenerator {
         let to_write = buf.len().min(remaining);
         let chunk = &mut buf[..to_write];
 
-        // Determine number of blocks to generate
-        let start_block = self.current_pos / self.block_size;
-        let start_offset = self.current_pos % self.block_size;
-        let end_pos = self.current_pos + to_write;
-        let end_block = (end_pos - 1) / self.block_size;
-        let num_blocks = end_block - start_block + 1;
+        let parallel = self.max_threads > 1 && to_write >= PARALLEL_MIN_BYTES;
 
-        // Use parallel generation for large buffers (>=2 blocks), sequential for small
-        // This avoids rayon overhead for tiny chunks
-        const PARALLEL_THRESHOLD: usize = 2;
-
-        if num_blocks >= PARALLEL_THRESHOLD && self.max_threads > 1 {
-            // PARALLEL PATH: Generate all blocks in parallel
-            self.fill_chunk_parallel(chunk, start_block, start_offset, num_blocks)
-        } else {
-            // SEQUENTIAL PATH: Generate blocks one at a time (small buffers or single-threaded)
-            self.fill_chunk_sequential(chunk, start_block, start_offset, num_blocks)
-        }
-    }
-
-    /// Sequential fill for small buffers
-    #[inline]
-    fn fill_chunk_sequential(
-        &mut self,
-        chunk: &mut [u8],
-        start_block: usize,
-        start_offset: usize,
-        num_blocks: usize,
-    ) -> usize {
-        let mut offset = 0;
-
-        for i in 0..num_blocks {
-            let block_idx = start_block + i;
-            let block_offset = if i == 0 { start_offset } else { 0 };
-            let remaining_in_block = self.block_size - block_offset;
-            let to_copy = remaining_in_block.min(chunk.len() - offset);
-
-            // epoch_offset is relative to the last set_seed() call.
-            // ub = epoch_offset % unique_blocks ensures:
-            //   - dedup: blocks N * unique_blocks apart share the same ub (same content)
-            //   - stripe reproducibility: ub resets to 0 after each set_seed()
-            let epoch_offset = block_idx.saturating_sub(self.seed_epoch_start_block);
-            let ub = epoch_offset % self.unique_blocks;
-
-            let mut block_buf = vec![
-                0u8;
-                self.block_size.min(
-                    if self.total_size > 0 && self.total_size < self.block_size {
-                        self.total_size
-                    } else {
-                        self.block_size
-                    },
-                )
-            ];
-            let actual_block_size = block_buf.len();
-            fill_block(
-                &mut block_buf,
-                ub,
-                self.copy_lens[ub].min(actual_block_size),
-                ub as u64,
-                self.call_entropy,
-            );
-
-            // Copy needed portion
-            chunk[offset..offset + to_copy]
-                .copy_from_slice(&block_buf[block_offset..block_offset + to_copy]);
-
-            offset += to_copy;
-        }
-
-        let to_write = offset;
-        self.current_pos += to_write;
-
-        tracing::debug!(
-            "fill_chunk_sequential: generated {} blocks ({} MiB) for {} byte chunk",
-            num_blocks,
-            num_blocks * 4,
-            to_write
-        );
-
-        to_write
-    }
-
-    /// Parallel fill for large buffers (uses process-global Rayon thread pool — zero copy)
-    fn fill_chunk_parallel(
-        &mut self,
-        chunk: &mut [u8],
-        start_block: usize,
-        start_offset: usize,
-        num_blocks: usize,
-    ) -> usize {
-        use rayon::prelude::*;
-
-        let thread_pool = global_pool();
-
-        let call_entropy = self.call_entropy;
-        let copy_lens = &self.copy_lens;
-        let unique_blocks = self.unique_blocks;
+        // Cut the chunk at the block boundaries of the stream, which are not those of the chunk when it starts partway
+        // through a block.
         let block_size = self.block_size;
-        let seed_epoch_start_block = self.seed_epoch_start_block;
-        let total_size = self.total_size;
-        // For sub-block objects, compress relative to actual object size.
-        let actual_block_size = if total_size > 0 && total_size < block_size {
-            total_size
-        } else {
-            block_size
+        let start = self.current_pos;
+        let first_len = (block_size - start % block_size).min(to_write);
+        let (first, rest) = as_uninit(chunk).split_at_mut(first_len);
+        self.fill_piece(first, start);
+        let piece = |(i, piece): (usize, &mut [MaybeUninit<u8>])| {
+            self.fill_piece(piece, start + first_len + i * block_size);
         };
+        if parallel {
+            global_pool().install(|| rest.par_chunks_mut(block_size).enumerate().for_each(piece));
+        } else {
+            rest.chunks_mut(block_size).enumerate().for_each(piece);
+        }
 
-        // ZERO-COPY: Generate directly into output buffer using par_chunks_mut
-        thread_pool.install(|| {
-            chunk
-                .par_chunks_mut(block_size)
-                .enumerate()
-                .for_each(|(i, block_chunk)| {
-                    let block_idx = start_block + i;
-                    // epoch_offset resets to 0 at each set_seed() call.
-                    // ub = epoch_offset % unique_blocks: same ub within an epoch
-                    // means identical block content (dedup) and the epoch reset
-                    // means stripes are reproducible across stream positions.
-                    let epoch_offset = block_idx.saturating_sub(seed_epoch_start_block);
-                    let ub = epoch_offset % unique_blocks;
-
-                    // Handle first block with offset
-                    if i == 0 && start_offset > 0 {
-                        let mut temp = vec![0u8; actual_block_size];
-                        fill_block(
-                            &mut temp,
-                            ub,
-                            copy_lens[ub].min(actual_block_size),
-                            ub as u64,
-                            call_entropy,
-                        );
-                        let copy_len = actual_block_size
-                            .saturating_sub(start_offset)
-                            .min(block_chunk.len());
-                        block_chunk[..copy_len]
-                            .copy_from_slice(&temp[start_offset..start_offset + copy_len]);
-                    } else {
-                        let actual_len = block_chunk.len().min(block_size);
-                        fill_block(
-                            &mut block_chunk[..actual_len],
-                            ub,
-                            copy_lens[ub].min(actual_len),
-                            ub as u64,
-                            call_entropy,
-                        );
-                    }
-                });
-        });
-
-        let to_write = chunk.len();
         self.current_pos += to_write;
-
-        tracing::debug!(
-            "fill_chunk_parallel: ZERO-COPY generated {} blocks ({} MiB) for {} byte chunk",
-            num_blocks,
-            num_blocks * 4,
-            to_write
-        );
-
         to_write
+    }
+
+    /// Write the bytes of the stream from `at` on. They must lie in one block.
+    fn fill_piece(&self, out: &mut [MaybeUninit<u8>], at: usize) {
+        // The epoch restarts at every set_seed(), so that a stripe has the same bytes wherever in the stream it is. Blocks
+        // with the same `ub` within an epoch are identical (deduplication).
+        let ub =
+            (at / self.block_size).saturating_sub(self.seed_epoch_start_block) % self.unique_blocks;
+        // An object smaller than a block is one block of its own size, so that its compression ratio is what was asked.
+        let block_len = self.block_size.min(self.total_size);
+        let copy_len = self.copy_lens[ub].min(block_len);
+        let offset = at % self.block_size;
+        fill_block_piece(out, block_len, offset, ub, copy_len, self.call_entropy);
     }
 
     /// Reset generator to start

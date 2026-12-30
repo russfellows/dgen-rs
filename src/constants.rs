@@ -19,3 +19,12 @@ pub const MIN_RUN_LENGTH: usize = 64;
 
 /// Maximum run length for back-references (256 bytes)
 pub const MAX_RUN_LENGTH: usize = 256;
+
+/// From this many bytes in one call on, several threads share the work (if the caller allows more than one). Below it the
+/// calling thread is done sooner than the others are awake: it makes tens of gigabytes a second. Waking a pool for
+/// every object costs far more CPU time than the data, above all when many threads generate at once.
+pub const PARALLEL_MIN_BYTES: usize = 32 * 1024 * 1024;
+
+/// Independent random streams that [`fill_random`](crate::fill_random) runs side by side: the 64-bit numbers in one 512-bit
+/// vector.
+pub const FILL_LANES: usize = 8;

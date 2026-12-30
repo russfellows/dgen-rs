@@ -2,6 +2,31 @@
 
 All notable changes to dgen-rs/dgen-py will be documented in this file.
 
+## [0.4.0] - unreleased
+
+### Changed
+
+- **Random data is made straight in the caller's memory, 8 streams at a time.** The generator is still xoshiro256++, now with
+  8 independent streams side by side, so that one AVX-512 or AVX2 instruction advances all of them (chosen at run time;
+  without either the same bytes come from plain code). There is no temporary block, no second copy and no zeroing first
+  (issue #12). On one core of a current server CPU, 4 MiB buffers: 44 GB/s instead of 4.
+- **The same seed gives other bytes than in 0.3.0.** They are the same on every CPU, for any number of threads, and however
+  a stream is cut into calls.
+- **Threads only where they help.** A call for less than 32 MiB (`constants::PARALLEL_MIN_BYTES`) is done by the calling
+  thread. Waking a pool for each buffer cost far more CPU time than the data on machines with hundreds of CPUs: a
+  storage benchmark that wrote 4 MiB objects spent 87% of its CPU time on idle pool threads looking for work. The
+  library's own pool is started when it is first needed, not by every generator.
+- Seeds are scrambled before use: buffers whose seeds are counted up, or spread with a constant, share no data.
+
+### Added
+
+- `fill_random(buf, seed)`: overwrite a buffer that the caller keeps and reuses, on the calling thread. No allocation.
+
+### Fixed
+
+- A multi-threaded `fill_chunk` that started partway through a block left bytes unwritten and gave other data than the same
+  stream in one call (issue #11).
+
 ## [0.3.0] - 2026-07-10
 
 ### Added

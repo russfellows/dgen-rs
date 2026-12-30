@@ -2,7 +2,7 @@
 
 **The world's fastest Python random data generator — NUMA-aware, zero-copy, with configurable deduplication and compression ratios**
 
-[![Version](https://img.shields.io/badge/version-0.3.0-blue)](https://pypi.org/project/dgen-py/)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue)](https://pypi.org/project/dgen-py/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/dgen-py)](https://pypi.org/project/dgen-py/)
 [![Python Version](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org)
@@ -10,6 +10,7 @@
 
 ## Features
 
+- **Faster fill, no tuning** (v0.4.0): 8 random streams side by side (AVX-512, AVX2 or plain code, chosen at run time), written straight into the caller's buffer, and threads only for calls of 32 MiB and more. New in Rust: `fill_random(buf, seed)` for buffers that are reused. The same seed gives other bytes than v0.3.0. See [CHANGELOG.md](CHANGELOG.md)
 - **Numeric Distributions** (v0.3.0): `generate_uniform()`, `normalize_rows()`, `generate_uniform_vectors()` — parallel uniform float32 generation and L2 row normalization in Rust, up to **28× faster end-to-end** than NumPy for ML/vector-database workloads (embeddings, ANN indexes)
 - **Global Thread Pool** (v0.2.4): process-global `OnceLock<ThreadPool>` shared across all callers; auto-sizes via sibling-process detection so concurrent callers never spawn too many OS threads
 - **Zero-Copy Slices** (v0.2.3) Using a Rolling Pool / BufferPool: zero-copy slices from a pre-generated 1 MB block — 16× speedup for 64 KB objects; `generate_buffer()` uses it automatically

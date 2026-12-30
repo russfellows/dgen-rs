@@ -16,10 +16,16 @@
 //!
 //! # Solution
 //!
-//! [`RollingPool`] generates one [`BLOCK_SIZE`]-aligned buffer **once**, then
+//! [`RollingPool`] fills one buffer of [`BLOCK_SIZE`] bytes, then
 //! hands out zero-copy [`bytes::Bytes`] windows via [`bytes::Bytes::slice`].
 //! Each window holds its own `Arc` reference into the backing allocation so
 //! in-flight buffers remain valid after the pool is refilled.
+//!
+//! When the buffer is used up, the same one is overwritten with new data, unless a window of it is still alive: then the
+//! pool takes another buffer. It is never zeroed in between.
+//!
+//! The buffer lies on a page boundary, and so does every window of a page (4 KiB) or more. Direct I/O (`O_DIRECT`) takes such
+//! windows as they are, without a copy. Smaller windows follow each other without a gap.
 //!
 //! For objects larger than [`BLOCK_SIZE`], the pool is bypassed and data is
 //! generated on demand (the network/storage round-trip dominates anyway).
@@ -55,14 +61,52 @@
 
 use bytes::Bytes;
 
-use crate::constants::BLOCK_SIZE;
-use crate::generator::generate_data_simple;
+use crate::constants::{BLOCK_SIZE, WINDOW_ALIGN};
+use crate::generator::{generate_data_simple, DataGenerator, GeneratorConfig, NumaMode};
+use std::sync::Arc;
+
+/// Memory of a page, on a page boundary
+#[repr(C, align(4096))]
+#[derive(Clone)]
+struct Page([u8; WINDOW_ALIGN]);
+
+const _: () = assert!(align_of::<Page>() == WINDOW_ALIGN && size_of::<Page>() == WINDOW_ALIGN);
+
+/// The buffer of a pool
+struct Block(Vec<Page>);
+
+impl Block {
+    fn new() -> Self {
+        Self(vec![Page([0; WINDOW_ALIGN]); BLOCK_SIZE / WINDOW_ALIGN])
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the pages are arrays of bytes, one after another without gaps.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), BLOCK_SIZE) }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above, and `&mut self` is exclusive.
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), BLOCK_SIZE) }
+    }
+}
+
+/// What the windows hold on to
+struct Window(Arc<Block>);
+
+impl AsRef<[u8]> for Window {
+    fn as_ref(&self) -> &[u8] {
+        self.0.bytes()
+    }
+}
 
 /// High-frequency small-object data pool with a rolling pointer.
 ///
 /// See the [module documentation](self) for design rationale and performance notes.
 pub struct RollingPool {
-    // The current 1 MB backing allocation (Arc-counted by bytes::Bytes).
+    // The current 1 MB buffer. The windows count on it too.
+    block: Arc<Block>,
+    // All of it, for the windows to be cut from.
     data: Bytes,
     // Byte cursor: next slice starts here.
     position: usize,
@@ -82,13 +126,15 @@ impl RollingPool {
     ///   refill.  `1` = no deduplication.
     /// - `compress`: Compression factor.  `1` = incompressible.
     pub fn new(dedup: usize, compress: usize) -> Self {
-        let data = generate_block(dedup, compress);
-        Self {
-            data,
+        let mut pool = Self {
+            block: Arc::new(Block::new()),
+            data: Bytes::new(),
             position: 0,
             dedup: dedup.max(1),
             compress: compress.max(1),
-        }
+        };
+        pool.refill();
+        pool
     }
 
     /// Return a zero-copy `Bytes` window of exactly `size` bytes.
@@ -112,12 +158,21 @@ impl RollingPool {
             return buf.into_bytes();
         }
 
+        // A window of a page or more starts on a page.
+        let next = |position: usize| {
+            if size >= WINDOW_ALIGN {
+                position.next_multiple_of(WINDOW_ALIGN)
+            } else {
+                position
+            }
+        };
+
         // Refill if current pool doesn't have enough bytes left.
-        if self.position + size > self.data.len() {
+        if next(self.position) + size > self.data.len() {
             self.refill();
         }
 
-        let start = self.position;
+        let start = next(self.position);
         let end = start + size;
         self.position = end;
 
@@ -159,18 +214,27 @@ impl RollingPool {
     // ── Private helpers ───────────────────────────────────────────────────────
 
     fn refill(&mut self) {
-        self.data = generate_block(self.dedup, self.compress);
+        // Ours goes first, or the buffer would still be in use.
+        self.data = Bytes::new();
+        if Arc::get_mut(&mut self.block).is_none() {
+            self.block = Arc::new(Block::new());
+        }
+        let block = Arc::get_mut(&mut self.block).expect("nobody else has it");
+        let written = DataGenerator::new(GeneratorConfig {
+            size: BLOCK_SIZE,
+            dedup_factor: self.dedup,
+            compress_factor: self.compress,
+            numa_mode: NumaMode::Disabled,
+            max_threads: Some(1),
+            numa_node: None,
+            block_size: None,
+            seed: None,
+        })
+        .fill_chunk(block.bytes_mut());
+        debug_assert_eq!(written, BLOCK_SIZE);
+        self.data = Bytes::from_owner(Window(Arc::clone(&self.block)));
         self.position = 0;
     }
-}
-
-/// Generate exactly BLOCK_SIZE bytes and convert to Bytes (zero-copy for UMA).
-fn generate_block(dedup: usize, compress: usize) -> Bytes {
-    let mut buf = generate_data_simple(BLOCK_SIZE, dedup, compress);
-    // truncate is a no-op here (len == BLOCK_SIZE) but guards against any
-    // future change in generate_data_simple's minimum allocation.
-    buf.truncate(BLOCK_SIZE);
-    buf.into_bytes()
 }
 
 // =============================================================================
@@ -182,6 +246,38 @@ mod tests {
     use super::*;
 
     // ── Correctness ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn windows_of_a_page_or_more_start_on_a_page_and_never_repeat_one() {
+        let mut pool = RollingPool::new(1, 1);
+        let mut seen = std::collections::HashSet::new();
+        for size in [WINDOW_ALIGN, 5000, 128 << 10, 700_000, BLOCK_SIZE] {
+            for _ in 0..40 {
+                pool.next_slice(100); // the cursor is off the page boundary
+                let window = pool.next_slice(size);
+                assert_eq!(window.len(), size);
+                assert_eq!(window.as_ptr() as usize % WINDOW_ALIGN, 0, "{size} bytes");
+                for page in window.chunks_exact(WINDOW_ALIGN) {
+                    assert!(seen.insert(page[..16].to_vec()), "{size} bytes");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_buffer_is_used_again_but_not_while_a_window_is_alive() {
+        let mut pool = RollingPool::new(1, 1);
+        let first = pool.next_slice(BLOCK_SIZE);
+        let (address, content) = (first.as_ptr(), first.to_vec());
+        let second = pool.next_slice(BLOCK_SIZE);
+        assert_ne!(second.as_ptr(), address);
+        assert!(first == content, "a window in use was overwritten");
+        let address = second.as_ptr();
+        drop(second);
+        let third = pool.next_slice(BLOCK_SIZE);
+        assert_eq!(third.as_ptr(), address);
+        assert_ne!(first, third);
+    }
 
     #[test]
     fn test_exact_size_returned() {

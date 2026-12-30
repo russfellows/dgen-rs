@@ -28,3 +28,6 @@ pub const PARALLEL_MIN_BYTES: usize = 32 * 1024 * 1024;
 /// Independent random streams that [`fill_random`](crate::fill_random) runs side by side: the 64-bit numbers in one 512-bit
 /// vector.
 pub const FILL_LANES: usize = 8;
+
+/// Windows of [`RollingPool`](crate::RollingPool) of at least this size lie on such a boundary: a page, as direct I/O wants it.
+pub const WINDOW_ALIGN: usize = 4096;

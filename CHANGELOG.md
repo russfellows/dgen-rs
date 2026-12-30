@@ -20,6 +20,9 @@ All notable changes to dgen-rs/dgen-py will be documented in this file.
 - Seeds are scrambled before use: buffers and objects whose seeds are counted up, or spread with a constant, share no data.
   Before, an object with seed 1001 had all blocks but one in common with the one with seed 1000.
 
+- `RollingPool` overwrites its 1 MiB buffer when it is used up and no window of it is alive, instead of taking new memory each
+  time. Windows of 4 KiB and more lie on a page boundary, so that direct I/O takes them without a copy.
+
 ### Added
 
 - `fill_random(buf, seed)`: overwrite a buffer that the caller keeps and reuses, on the calling thread. No allocation.

@@ -2,7 +2,7 @@
 
 All notable changes to dgen-rs/dgen-py will be documented in this file.
 
-## [0.4.0] - unreleased
+## [0.4.0] - 2026-12-30
 
 ### Changed
 

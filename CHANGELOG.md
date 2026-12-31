@@ -2,6 +2,17 @@
 
 All notable changes to dgen-rs/dgen-py will be documented in this file.
 
+## [0.4.1] - 2026-12-30
+
+Documentation only; the code is that of 0.4.0.
+
+### Changed
+
+- **README with current measurements only.** Tables and claims from older versions and machines are gone, among them "up to 200x
+  faster than NumPy". The comparison is now best against best, for fully random bytes: 6 to 10 times as fast as NumPy on one
+  CPU, and about 3 times in one process with the best number of threads for each.
+- Links in the README also work on PyPI and crates.io.
+
 ## [0.4.0] - 2026-12-30
 
 ### Changed

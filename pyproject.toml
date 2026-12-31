@@ -1,7 +1,7 @@
 [project]
 name = "dgen-py"
-version = "0.4.0"
-description = "The world's fastest Python random data generation - with NUMA optimization and zero-copy interface"
+version = "0.4.1"
+description = "Fast random data for Python and Rust, with configurable deduplication and compression ratios, NUMA support and zero-copy buffers"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

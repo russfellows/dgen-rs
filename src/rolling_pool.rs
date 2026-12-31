@@ -66,6 +66,7 @@
 use bytes::Bytes;
 
 use crate::constants::{BLOCK_SIZE, WINDOW_ALIGN};
+use crate::fork::forks;
 use crate::generator::{fill_block_piece, generate_call_entropy, generate_data_simple};
 use std::mem::MaybeUninit;
 use std::sync::Arc;
@@ -132,6 +133,8 @@ pub struct RollingPool {
     // Generation parameters — a change triggers a refill.
     dedup: usize,
     compress: usize,
+    // The value of `forks` when `data` and `seed` were made.
+    forks: u64,
 }
 
 impl RollingPool {
@@ -152,6 +155,7 @@ impl RollingPool {
             seed: generate_call_entropy(),
             dedup: dedup.max(1),
             compress: compress.max(1),
+            forks: forks(),
         };
         pool.refill();
         pool
@@ -170,6 +174,14 @@ impl RollingPool {
     /// Panics if `size == 0`.
     pub fn next_slice(&mut self, size: usize) -> Bytes {
         assert!(size > 0, "next_slice: size must be > 0");
+
+        // A forked process must not hand out what its parent does too.
+        let forks = forks();
+        if self.forks != forks {
+            self.forks = forks;
+            self.seed = generate_call_entropy();
+            self.refill();
+        }
 
         // Large object fast path — pool not used.
         if size > BLOCK_SIZE {

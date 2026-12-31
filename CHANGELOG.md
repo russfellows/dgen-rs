@@ -8,8 +8,13 @@ All notable changes to dgen-rs/dgen-py will be documented in this file.
 
 - **A forked process could hang in its first call of 32 MiB or more**, if another thread of its parent was making such a call at the
   moment of the fork (as with `multiprocessing` and data loaders that fork while data is made). The child inherited the lock of the
-  thread pool, locked for ever by a thread that it does not have. Every process now has a lock of its own. In a test that forks
-  while other threads make large calls, 51 of 2,278 children hung before, and none of 8,655 now. Test: `tests/test_fork_lock.rs`.
+  thread pool, or of the cache sizes that are read at the first call, held by a thread that it does not have. Every process now has a
+  pool lock of its own, and nothing waits for the cache sizes. Test: `tests/test_fork_lock.rs`. In a separate stress test that forks while
+  other threads make large calls, 46 of 2,006 children hung before, and none of 8,506 now.
+- **A forked process could get the same random data as its parent**, and so could all processes forked from one: from
+  `thread_local::next_slice`, a `RollingPool` or `BufferPool`, `generate_buffer()` below 1 MiB, or a generator without a seed that were used
+  before the fork. They now go on with data of their own. With a seed the data is the same in every process, as before. Test:
+  `tests/test_fork_data.rs`.
 
 ## [0.4.1] - 2026-12-30
 

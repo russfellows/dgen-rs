@@ -15,6 +15,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::cache;
 use crate::constants::*;
 use crate::fill::{as_uninit, fill_compressible, fill_uninit, scramble};
+use crate::fork::forks;
 use std::mem::MaybeUninit;
 
 #[cfg(feature = "numa")]
@@ -760,7 +761,9 @@ pub(crate) fn generate_call_entropy() -> u64 {
         rng.next_u64()
     };
 
-    time_entropy.wrapping_add(urandom_entropy)
+    // Forked processes have the same `rng`, and may be here at the same time.
+    let process = scramble(u64::from(std::process::id()));
+    time_entropy.wrapping_add(urandom_entropy) ^ process
 }
 
 // =============================================================================
@@ -1156,7 +1159,8 @@ fn pool_of_this_process() -> &'static PoolOfProcess {
 /// has the old one can finish with it.
 ///
 /// A process that was forked from one with a pool has none of its threads, and gets a pool of its own, whatever the other threads of
-/// its parent were doing at the time.
+/// its parent were doing at the time. So ask for it again after a fork: a handle from before is of no use in the child, and
+/// `install` on it would wait for ever.
 pub fn global_pool() -> Arc<rayon::ThreadPool> {
     own_pool().0
 }
@@ -1365,6 +1369,10 @@ pub struct DataGenerator {
     seed_epoch_start_block: usize,
     max_threads: usize,
     block_size: usize,
+    /// Whether the caller gave the seed
+    seeded: bool,
+    /// The value of [`forks`] when `call_entropy` was made
+    forks: u64,
 }
 
 impl DataGenerator {
@@ -1423,10 +1431,14 @@ impl DataGenerator {
             seed_epoch_start_block: 0,
             max_threads,
             block_size,
+            seeded: config.seed.is_some(),
+            forks: forks(),
         }
     }
 
     /// Fill the next chunk of data
+    ///
+    /// In a forked process a generator without a seed goes on with other data than its parent; with a seed it is the same.
     ///
     /// Returns the number of bytes written. When this returns 0, generation is complete.
     ///
@@ -1444,6 +1456,14 @@ impl DataGenerator {
         if self.current_pos >= self.total_size {
             tracing::trace!("fill_chunk: already complete");
             return 0;
+        }
+
+        let forks = forks();
+        if self.forks != forks {
+            self.forks = forks;
+            if !self.seeded {
+                self.call_entropy = generate_call_entropy();
+            }
         }
 
         let remaining = self.total_size - self.current_pos;
@@ -1574,6 +1594,7 @@ impl DataGenerator {
     ///
     pub fn set_seed(&mut self, seed: Option<u64>) {
         self.call_entropy = seed.unwrap_or_else(generate_call_entropy);
+        self.seeded = seed.is_some();
         // Record current block as epoch start so epoch_offset resets to 0
         // from this point, making stripe data reproducible across positions.
         self.seed_epoch_start_block = self.current_pos / self.block_size;

@@ -12,7 +12,7 @@ use crate::constants::{STREAM_ABOVE_ALL_CACHES, STREAM_ABOVE_ONE_CACHE};
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The level 3 caches of this machine, in bytes
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,8 +21,23 @@ struct Caches {
     all: usize,
 }
 
-static CACHES: LazyLock<Option<Caches>> =
-    LazyLock::new(|| read_caches(Path::new("/sys/devices/system/cpu")));
+const NOT_READ_YET: usize = usize::MAX;
+static ONE: AtomicUsize = AtomicUsize::new(0);
+static ALL: AtomicUsize = AtomicUsize::new(NOT_READ_YET);
+
+/// Read once and kept. Threads that ask at the same time all read them: were they to wait for the first, a process forked at that
+/// moment would wait for ever.
+fn caches() -> Option<Caches> {
+    let mut all = ALL.load(Ordering::Acquire);
+    if all == NOT_READ_YET {
+        let read = read_caches(Path::new("/sys/devices/system/cpu"));
+        all = read.map_or(0, |caches| caches.all);
+        ONE.store(read.map_or(0, |caches| caches.one), Ordering::Relaxed);
+        ALL.store(all, Ordering::Release);
+    }
+    let one = ONE.load(Ordering::Relaxed);
+    (all > 0).then_some(Caches { one, all })
+}
 
 /// What the kernel says; None if it does not (another system, or a virtual machine without this).
 fn read_caches(cpus: &Path) -> Option<Caches> {
@@ -56,7 +71,7 @@ fn read_caches(cpus: &Path) -> Option<Caches> {
 /// Whether to write past the caches, if each of `processes` processes writes `bytes` again and again.
 pub(crate) fn too_large(bytes: usize, processes: usize) -> bool {
     // Only there is `copy_past_cache` what it says.
-    cfg!(target_arch = "x86_64") && CACHES.is_some_and(|caches| exceeds(caches, bytes, processes))
+    cfg!(target_arch = "x86_64") && caches().is_some_and(|caches| exceeds(caches, bytes, processes))
 }
 
 fn exceeds(caches: Caches, bytes: usize, processes: usize) -> bool {

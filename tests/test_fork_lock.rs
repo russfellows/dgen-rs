@@ -15,6 +15,15 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// A call that uses the pool
 const LARGE: usize = 64 << 20;
 
+/// Removes the pipe in any case: a process that gets our number later would wait at it.
+struct Pipe(std::path::PathBuf);
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn fill() -> bool {
     let mut data = vec![0u8; LARGE];
     dgen_data::fill_random(&mut data, 1);
@@ -32,6 +41,7 @@ fn a_child_does_not_wait_for_a_lock_that_its_parent_held() {
     let _ = std::fs::remove_file(&file);
     let name = CString::new(file.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let pipe = Pipe(file.clone());
     let held = std::thread::spawn(|| dgen_data::global_pool().current_num_threads());
     std::thread::sleep(Duration::from_millis(500));
     assert!(!held.is_finished(), "the thread must be inside the library");
@@ -59,7 +69,7 @@ fn a_child_does_not_wait_for_a_lock_that_its_parent_held() {
     // Let the thread go on, and see that the parent is well.
     let read = std::fs::read(&file);
     assert!(held.join().unwrap() > 0);
-    let _ = std::fs::remove_file(&file);
+    drop(pipe);
     assert!(read.is_ok() && fill());
     assert!(ended, "the child hung");
     assert_eq!(status, 0, "the child failed");

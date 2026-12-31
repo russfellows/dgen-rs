@@ -234,8 +234,13 @@ fn zstd_ratio(data: &[u8]) -> Option<f64> {
         .spawn()
         .ok()?;
 
-    child.stdin.take()?.write_all(data).ok()?;
-    let output = child.wait_with_output().ok()?;
+    // Written by another thread while this one reads: zstd stops reading when the pipe with its output is full, and with data that
+    // does not compress both sides then waited for each other for ever.
+    let mut input = child.stdin.take()?;
+    let output = std::thread::scope(|s| {
+        s.spawn(move || input.write_all(data));
+        child.wait_with_output().ok()
+    })?;
     if output.stdout.is_empty() {
         return None;
     }

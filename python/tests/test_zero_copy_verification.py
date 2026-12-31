@@ -37,7 +37,7 @@ def test_system_info():
         print("⚠ NUMA info not available (non-Linux or NUMA not compiled)")
         return None
 
-def test_uma_performance(info):
+def check_uma_performance(info):
     """Test 2: Verify UMA performance is preserved"""
     print_section("TEST 2: UMA Performance Preservation")
     
@@ -195,7 +195,7 @@ def test_streaming_api():
         return True
     else:
         print(f"\n❌ FAIL: Size mismatch ({bytes_read:,} != {TEST_SIZE:,})")
-        return False
+        raise AssertionError(f"{bytes_read:,} bytes instead of {TEST_SIZE:,}")
 
 def main():
     print("=" * 60)
@@ -208,7 +208,7 @@ def main():
     info = test_system_info()
     
     # Test 2: UMA performance
-    uma_pass = test_uma_performance(info)
+    uma_pass = check_uma_performance(info)
     if not uma_pass:
         print("\n❌ CRITICAL: UMA performance regression detected!")
         sys.exit(1)

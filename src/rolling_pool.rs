@@ -16,10 +16,20 @@
 //!
 //! # Solution
 //!
-//! [`RollingPool`] generates one [`BLOCK_SIZE`]-aligned buffer **once**, then
+//! [`RollingPool`] fills one buffer of [`BLOCK_SIZE`] bytes, then
 //! hands out zero-copy [`bytes::Bytes`] windows via [`bytes::Bytes::slice`].
 //! Each window holds its own `Arc` reference into the backing allocation so
 //! in-flight buffers remain valid after the pool is refilled.
+//!
+//! When the buffer is used up, the same one is overwritten with new data, unless a window of it is still alive: then the
+//! pool takes another buffer. It is never zeroed in between.
+//!
+//! The buffer lies on a page boundary, and so does every window of a page (4 KiB) or more. Direct I/O (`O_DIRECT`) takes such
+//! windows as they are, without a copy. Smaller windows follow each other without a gap.
+//!
+//! With a compression ratio above 1 every window is made for itself, at the start of the buffer. Cut from a block, a window
+//! smaller than a page could be all zeros and the next might not compress at all. The deduplication ratio has no effect within
+//! a buffer, which is a single block.
 //!
 //! For objects larger than [`BLOCK_SIZE`], the pool is bypassed and data is
 //! generated on demand (the network/storage round-trip dominates anyway).
@@ -55,17 +65,70 @@
 
 use bytes::Bytes;
 
-use crate::constants::BLOCK_SIZE;
-use crate::generator::generate_data_simple;
+use crate::constants::{BLOCK_SIZE, WINDOW_ALIGN};
+use crate::generator::{fill_block_piece, generate_call_entropy, generate_data_simple};
+use std::mem::MaybeUninit;
+use std::sync::Arc;
+
+/// Memory of a page, on a page boundary
+#[repr(C, align(4096))]
+struct Page([u8; WINDOW_ALIGN]);
+
+const _: () = assert!(align_of::<Page>() == WINDOW_ALIGN && size_of::<Page>() == WINDOW_ALIGN);
+
+/// The buffer of a pool. Its first `written` bytes have data.
+struct Block {
+    pages: Box<[MaybeUninit<Page>]>,
+    written: usize,
+}
+
+impl Block {
+    /// With room for `size` bytes, not zeroed.
+    fn new(size: usize) -> Self {
+        Self {
+            pages: Box::new_uninit_slice(size.div_ceil(WINDOW_ALIGN)),
+            written: 0,
+        }
+    }
+
+    fn room(&self) -> usize {
+        self.pages.len() * WINDOW_ALIGN
+    }
+
+    /// Overwrite the beginning with `size` bytes of `seed` that compress by `compress`.
+    fn write(&mut self, size: usize, compress: usize, seed: u64) {
+        assert!(size <= self.room());
+        // SAFETY: the pages are arrays of bytes, one after another without gaps, and `&mut self` is exclusive.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(self.pages.as_mut_ptr().cast::<MaybeUninit<u8>>(), size)
+        };
+        fill_block_piece(bytes, size, 0, 0, compress, seed, false);
+        self.written = size;
+    }
+}
+
+/// What the windows hold on to
+struct Window(Arc<Block>);
+
+impl AsRef<[u8]> for Window {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: `write` has written so many bytes, and nobody writes while a window has the block.
+        unsafe { std::slice::from_raw_parts(self.0.pages.as_ptr().cast(), self.0.written) }
+    }
+}
 
 /// High-frequency small-object data pool with a rolling pointer.
 ///
 /// See the [module documentation](self) for design rationale and performance notes.
 pub struct RollingPool {
-    // The current 1 MB backing allocation (Arc-counted by bytes::Bytes).
+    // The current 1 MB buffer. The windows count on it too.
+    block: Arc<Block>,
+    // All of it, for the windows to be cut from.
     data: Bytes,
     // Byte cursor: next slice starts here.
     position: usize,
+    // Seed of the next fill. Counted up: the generator scrambles seeds, so neighbours share nothing.
+    seed: u64,
     // Generation parameters — a change triggers a refill.
     dedup: usize,
     compress: usize,
@@ -82,13 +145,16 @@ impl RollingPool {
     ///   refill.  `1` = no deduplication.
     /// - `compress`: Compression factor.  `1` = incompressible.
     pub fn new(dedup: usize, compress: usize) -> Self {
-        let data = generate_block(dedup, compress);
-        Self {
-            data,
+        let mut pool = Self {
+            block: Arc::new(Block::new(BLOCK_SIZE)),
+            data: Bytes::new(),
             position: 0,
+            seed: generate_call_entropy(),
             dedup: dedup.max(1),
             compress: compress.max(1),
-        }
+        };
+        pool.refill();
+        pool
     }
 
     /// Return a zero-copy `Bytes` window of exactly `size` bytes.
@@ -112,12 +178,25 @@ impl RollingPool {
             return buf.into_bytes();
         }
 
+        if self.compress > 1 {
+            return self.overwrite(size);
+        }
+
+        // A window of a page or more starts on a page.
+        let next = |position: usize| {
+            if size >= WINDOW_ALIGN {
+                position.next_multiple_of(WINDOW_ALIGN)
+            } else {
+                position
+            }
+        };
+
         // Refill if current pool doesn't have enough bytes left.
-        if self.position + size > self.data.len() {
+        if next(self.position) + size > self.data.len() {
             self.refill();
         }
 
-        let start = self.position;
+        let start = next(self.position);
         let end = start + size;
         self.position = end;
 
@@ -152,6 +231,8 @@ impl RollingPool {
     }
 
     /// Bytes remaining in the current pool before the next refill.
+    ///
+    /// 0 with a compression ratio above 1: then every window is made when it is asked for.
     pub fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.position)
     }
@@ -159,18 +240,29 @@ impl RollingPool {
     // ── Private helpers ───────────────────────────────────────────────────────
 
     fn refill(&mut self) {
-        self.data = generate_block(self.dedup, self.compress);
+        // With compression every window is made for itself.
+        self.data = Bytes::new();
         self.position = 0;
+        if self.compress == 1 {
+            self.data = self.overwrite(BLOCK_SIZE);
+        }
     }
-}
 
-/// Generate exactly BLOCK_SIZE bytes and convert to Bytes (zero-copy for UMA).
-fn generate_block(dedup: usize, compress: usize) -> Bytes {
-    let mut buf = generate_data_simple(BLOCK_SIZE, dedup, compress);
-    // truncate is a no-op here (len == BLOCK_SIZE) but guards against any
-    // future change in generate_data_simple's minimum allocation.
-    buf.truncate(BLOCK_SIZE);
-    buf.into_bytes()
+    /// New data in the buffer, or in another one if a window of this one is still alive.
+    fn overwrite(&mut self, size: usize) -> Bytes {
+        // Ours goes first, or the buffer would still be in use.
+        self.data = Bytes::new();
+        // Nor one much larger than the window, which would keep all of it alive.
+        let largest = 2 * size.next_multiple_of(WINDOW_ALIGN);
+        let fits = |block: &mut Block| (size..=largest).contains(&block.room());
+        if !Arc::get_mut(&mut self.block).is_some_and(fits) {
+            self.block = Arc::new(Block::new(size));
+        }
+        let block = Arc::get_mut(&mut self.block).expect("nobody else has it");
+        block.write(size, self.compress, self.seed);
+        self.seed = self.seed.wrapping_add(1);
+        Bytes::from_owner(Window(Arc::clone(&self.block)))
+    }
 }
 
 // =============================================================================
@@ -182,6 +274,76 @@ mod tests {
     use super::*;
 
     // ── Correctness ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn windows_of_a_page_or_more_start_on_a_page_and_never_repeat_one() {
+        let mut pool = RollingPool::new(1, 1);
+        let mut seen = std::collections::HashSet::new();
+        for size in [WINDOW_ALIGN, 5000, 128 << 10, 700_000, BLOCK_SIZE] {
+            for _ in 0..40 {
+                pool.next_slice(100); // the cursor is off the page boundary
+                let window = pool.next_slice(size);
+                assert_eq!(window.len(), size);
+                assert_eq!(window.as_ptr() as usize % WINDOW_ALIGN, 0, "{size} bytes");
+                for page in window.as_chunks::<WINDOW_ALIGN>().0 {
+                    assert!(seen.insert(page[..16].to_vec()), "{size} bytes");
+                }
+            }
+        }
+    }
+
+    /// Storage that compresses or deduplicates sees each object for itself.
+    #[test]
+    fn every_window_has_its_own_share_of_zeros() {
+        for compress in [2, 4] {
+            let mut pool = RollingPool::new(1, compress);
+            let mut seen = std::collections::HashSet::new();
+            let mut held = Vec::new();
+            for size in [1000, WINDOW_ALIGN, 64 << 10, 600_000, BLOCK_SIZE] {
+                for n in 0..20 {
+                    let window = pool.next_slice(size);
+                    assert_eq!(window.len(), size);
+                    assert_eq!(window.as_ptr() as usize % WINDOW_ALIGN, 0);
+                    let zeros = window.iter().filter(|b| **b == 0).count() as f64 / size as f64;
+                    // One random byte in 256 is a zero too.
+                    let expected = 1.0 - (1.0 - 1.0 / 256.0) / compress as f64;
+                    assert!(
+                        (zeros - expected).abs() < 0.03,
+                        "{size}, {compress}:1: {zeros:.2}"
+                    );
+                    assert!(seen.insert(window[..16].to_vec()), "the same data twice");
+                    if n % 2 == 0 {
+                        held.push((window.clone(), window.to_vec()));
+                    }
+                }
+            }
+            assert!(held.iter().all(|(window, content)| window == content));
+        }
+        assert_eq!(RollingPool::new(1, 2).next_slice(1).len(), 1);
+    }
+
+    #[test]
+    fn a_small_window_does_not_keep_a_large_buffer_alive() {
+        let mut pool = RollingPool::new(1, 2);
+        drop(pool.next_slice(BLOCK_SIZE));
+        let _held = pool.next_slice(100);
+        assert_eq!(pool.block.room(), WINDOW_ALIGN);
+    }
+
+    #[test]
+    fn the_buffer_is_used_again_but_not_while_a_window_is_alive() {
+        let mut pool = RollingPool::new(1, 1);
+        let first = pool.next_slice(BLOCK_SIZE);
+        let (address, content) = (first.as_ptr(), first.to_vec());
+        let second = pool.next_slice(BLOCK_SIZE);
+        assert_ne!(second.as_ptr(), address);
+        assert!(first == content, "a window in use was overwritten");
+        let address = second.as_ptr();
+        drop(second);
+        let third = pool.next_slice(BLOCK_SIZE);
+        assert_eq!(third.as_ptr(), address);
+        assert_ne!(first, third);
+    }
 
     #[test]
     fn test_exact_size_returned() {

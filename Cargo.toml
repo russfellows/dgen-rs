@@ -1,7 +1,8 @@
 [package]
 name = "dgen-data"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
+rust-version = "1.89"  # AVX-512 intrinsics
 authors = ["Russ Fellows <russ.fellows@gmail.com>"]
 license = "MIT OR Apache-2.0"
 description = "High-performance random data generation with controllable deduplication and compression"
@@ -47,7 +48,6 @@ required-features = []
 [dependencies]
 # RNG and data generation
 rand = { version = "0.9", features = ["std", "alloc"] }
-rand_xoshiro = "0.7"  # Xoshiro256++ for high-performance RNG
 rayon = "1.10"  # Parallel data generation
 bytes = "^1.10"  # Zero-copy buffer type for Python integration
 
@@ -61,6 +61,7 @@ pyo3 = { version = "0.27", features = ["extension-module"], optional = true }
 # NUMA topology detection and thread pinning
 hwlocality = { version = "1.0.0-alpha.11", optional = true }
 core_affinity = { version = "0.8", optional = true }
+libc = "0.2"  # to ask for large pages
 num_cpus = "1.16"  # Required for NUMA detection
 
 # Logging
@@ -74,6 +75,7 @@ thiserror = "1.0"
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
 tempfile = "3.20"
+rand_xoshiro = "0.7"  # reference for the tests of fill_random
 
 [features]
 # Keep NUMA support opt-in to avoid hwloc/glibc runtime coupling in default wheels.

@@ -6,13 +6,15 @@
 //!
 //! Ported from s3dlio/src/data_gen_alt.rs with NUMA optimizations
 
-use rand::{RngCore, SeedableRng};
-use rand_xoshiro::Xoshiro256PlusPlus;
+use rand::RngCore;
 use rayon::prelude::*;
-use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::cache;
 use crate::constants::*;
+use crate::fill::{as_uninit, fill_compressible, fill_uninit, scramble};
+use std::mem::MaybeUninit;
 
 #[cfg(feature = "numa")]
 use crate::numa::NumaTopology;
@@ -418,47 +420,36 @@ pub fn generate_data(config: GeneratorConfig) -> DataBuffer {
         config.compress_factor
     );
 
-    // Calculate per-block copy lengths using integer error accumulation.
-    // For sub-block objects (nblocks == 1 and size < block_size), the
-    // "effective block" is `size` itself — not `block_size` — so that the
-    // requested compression ratio applies to the actual bytes returned.
-    let (f_num, f_den) = if config.compress_factor > 1 {
-        (config.compress_factor - 1, config.compress_factor)
-    } else {
-        (0, 1)
-    };
+    let compress_factor = config.compress_factor.max(1);
     let effective_block_size = if size < block_size { size } else { block_size };
-    let floor_len = (f_num * effective_block_size) / f_den;
-    let rem = (f_num * effective_block_size) % f_den;
-
-    let copy_lens: Vec<usize> = {
-        let mut v = Vec::with_capacity(unique_blocks);
-        let mut err = 0;
-        for _ in 0..unique_blocks {
-            err += rem;
-            if err >= f_den {
-                err -= f_den;
-                v.push(floor_len + 1);
-            } else {
-                v.push(floor_len);
-            }
-        }
-        v
-    };
 
     // Per-call entropy for RNG seeding — honour config.seed when provided
     let call_entropy = config.seed.unwrap_or_else(generate_call_entropy);
 
     // Allocate buffer (NUMA-aware if numa_node is specified).
-    // For sub-block objects, total_size = size (the actual object size, not a full 1 MiB block).
-    // For multi-block objects, total_size = nblocks * block_size (same as before).
-    let total_size = nblocks * effective_block_size;
+    // The last block is as short as the object needs.
+    let total_size = size;
     tracing::debug!(
         "Allocating {} bytes ({} blocks of {} B each)",
         total_size,
         nblocks,
         effective_block_size
     );
+
+    let block = |(i, chunk): (usize, &mut [MaybeUninit<u8>])| {
+        let (ub, len) = (i % unique_blocks, chunk.len());
+        fill_block_piece(chunk, len, 0, ub, compress_factor, call_entropy, false);
+    };
+
+    // Little data, for no node in particular: the calling thread does it, with or without NUMA support. It is done sooner
+    // than a pool could be started.
+    if config.numa_node.is_none()
+        && (total_size < PARALLEL_MIN_BYTES || config.max_threads == Some(1))
+    {
+        let mut data = fresh_blocks(total_size, effective_block_size, false, block);
+        data.truncate(requested_size);
+        return DataBuffer::Uma(data);
+    }
 
     // CRITICAL: UMA fast path - always use Vec<u8> when numa_node is None
     // This preserves 43-50 GB/s performance on UMA systems
@@ -482,9 +473,6 @@ pub fn generate_data(config: GeneratorConfig) -> DataBuffer {
     } else {
         DataBuffer::Uma(vec![0u8; total_size])
     };
-
-    #[cfg(not(feature = "numa"))]
-    let mut data_buffer = DataBuffer::Uma(vec![0u8; total_size]);
 
     // NUMA optimization check
     #[cfg(feature = "numa")]
@@ -621,14 +609,6 @@ pub fn generate_data(config: GeneratorConfig) -> DataBuffer {
             .expect("Failed to create thread pool")
     };
 
-    // Non-NUMA path: use the global Rayon pool directly (no per-call pool creation).
-    // The global pool is initialised once by Rayon on first use and reused for the
-    // lifetime of the process.  Rayon's work-stealing scheduler only spawns as many
-    // parallel tasks as there are chunks, so on a 256-core machine generating an
-    // 8 MiB object (2 × 4 MiB blocks) only 2 cores are used — no waste.
-    #[cfg(not(feature = "numa"))]
-    let _ = num_threads; // consumed by NUMA path only
-
     // First-touch memory initialization for NUMA locality
     // Only beneficial on true NUMA systems (>1 node)
     // On UMA systems, this just adds overhead
@@ -660,39 +640,23 @@ pub fn generate_data(config: GeneratorConfig) -> DataBuffer {
     // NUMA path: use the custom thread-pinned pool built above.
     #[cfg(all(feature = "numa", feature = "thread-pinning"))]
     pool.install(|| {
-        let data = data_buffer.as_mut_slice();
-        data.par_chunks_mut(effective_block_size)
+        data_buffer
+            .as_mut_slice()
+            .par_chunks_mut(effective_block_size)
             .enumerate()
             .for_each(|(i, chunk)| {
-                let ub = i % unique_blocks;
-                tracing::trace!("Filling block {} (unique block {})", i, ub);
-                fill_block(
-                    chunk,
-                    ub,
-                    copy_lens[ub].min(chunk.len()),
-                    ub as u64, // seed from unique-block index so duplicate blocks are identical
-                    call_entropy,
-                );
+                block((i, as_uninit(chunk)));
             });
     });
 
-    // Non-NUMA path: use the global Rayon pool (no per-call allocation).
+    // Without NUMA support: straight into fresh memory that is not zeroed first.
     #[cfg(not(all(feature = "numa", feature = "thread-pinning")))]
-    data_buffer
-        .as_mut_slice()
-        .par_chunks_mut(effective_block_size)
-        .enumerate()
-        .for_each(|(i, chunk)| {
-            let ub = i % unique_blocks;
-            tracing::trace!("Filling block {} (unique block {})", i, ub);
-            fill_block(
-                chunk,
-                ub,
-                copy_lens[ub].min(chunk.len()),
-                ub as u64, // seed from unique-block index so duplicate blocks are identical
-                call_entropy,
-            );
-        });
+    let mut data_buffer = DataBuffer::Uma(fresh_blocks(
+        total_size,
+        effective_block_size,
+        num_threads > 1 && total_size >= PARALLEL_MIN_BYTES,
+        block,
+    ));
 
     tracing::debug!(
         "Parallel generation complete, truncating to {} bytes (requested {})",
@@ -708,100 +672,83 @@ pub fn generate_data(config: GeneratorConfig) -> DataBuffer {
     data_buffer
 }
 
-/// Fill a single block with controlled compression
-///
-/// # Algorithm (OPTIMIZED January 2026)
-///
-/// **NEW METHOD (Current)**: Zero-fill for compression
-/// 1. Fill incompressible portion with Xoshiro256++ keystream (high-entropy random data)
-/// 2. Fill compressible portion with zeros (memset - extremely fast)
-///
-/// **OLD METHOD (Before Jan 2026)**: Back-reference approach
-/// - Filled entire block with RNG data
-/// - Created back-references using copy_within() in 64-256 byte chunks
-/// - SLOW: Required 2x memory traffic (write all, then copy 50% for 2:1 compression)
-/// - Example: 1 MB block @ 2:1 ratio = 1 MB RNG write + 512 KB of copy_within operations
-///
-/// **WHY CHANGED**:
-/// - Testing showed significant slowdown with compression enabled (1-4 GB/s vs 15 GB/s)
-/// - Back-references created small, inefficient memory copies
-/// - Zero-fill approach matches DLIO benchmark methodology
-/// - Much faster: memset is highly optimized (often CPU instruction or libc fast path)
-///
-/// **PERFORMANCE COMPARISON**:
-/// - Incompressible (copy_len=0): ~15 GB/s per core (both methods identical)
-/// - 2:1 compression (copy_len=50%): OLD ~2-4 GB/s, NEW ~10-12 GB/s (estimated)
-///
-/// # Parameters
-/// - `out`: Output buffer (BLOCK_SIZE bytes)
-/// - `unique_block_idx`: Index of unique block (for RNG seeding)
-/// - `copy_len`: Target bytes to make compressible (filled with zeros)
-/// - `block_sequence`: Sequential block number for RNG derivation
-/// - `seed_base`: Base seed for this generation session
-fn fill_block(
-    out: &mut [u8],
-    unique_block_idx: usize,
-    copy_len: usize,
-    block_sequence: u64,
-    seed_base: u64,
-) {
-    tracing::trace!(
-        "fill_block: idx={}, seq={}, copy_len={}, out_len={}",
-        unique_block_idx,
-        block_sequence,
-        copy_len,
-        out.len()
-    );
-
-    // Derive RNG from seed_base + sequential block number
-    // This ensures: same seed_base + same sequence → identical output
-    let seed = seed_base.wrapping_add(block_sequence);
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-
-    // OPTIMIZED COMPRESSION METHOD (January 2026):
-    // For compress_factor N:1 ratio, we want (N-1)/N of the block to be compressible
-    // Example: 2:1 ratio means 50% compressible, 4:1 means 75% compressible
-    //
-    // Strategy: Fill incompressible portion with RNG, compressible portion with zeros
-    // This is MUCH faster than the old back-reference approach
-
-    if copy_len == 0 {
-        // No compression: fill entire block with high-entropy random data
-        tracing::trace!(
-            "Filling {} bytes with RNG keystream (incompressible)",
-            out.len()
-        );
-        rng.fill_bytes(out);
-    } else {
-        // With compression: split between random and zeros
-        let incompressible_len = out.len().saturating_sub(copy_len);
-
-        tracing::trace!(
-            "Filling block: {} bytes random (incompressible) + {} bytes zeros (compressible)",
-            incompressible_len,
-            copy_len
-        );
-
-        // Step 1: Fill incompressible portion with high-entropy keystream
-        if incompressible_len > 0 {
-            rng.fill_bytes(&mut out[..incompressible_len]);
-        }
-
-        // Step 2: Fill compressible portion with zeros (memset - super fast!)
-        // This is typically optimized to a CPU instruction or fast libc call
-        if copy_len > 0 && incompressible_len < out.len() {
-            out[incompressible_len..].fill(0);
+/// Ask the kernel to back this memory with large pages, where they fit in. New memory costs a page fault for each page, and most
+/// of the time of a large buffer went there.
+fn ask_for_large_pages(space: &mut [MaybeUninit<u8>]) {
+    #[cfg(target_os = "linux")]
+    {
+        let before = space.as_ptr().align_offset(HUGE_PAGE_BYTES);
+        let len = space.len().saturating_sub(before) / HUGE_PAGE_BYTES * HUGE_PAGE_BYTES;
+        if len > 0 {
+            let start = space[before..].as_mut_ptr();
+            // SAFETY: the range lies in `space`, and the advice does not change what is in it. If the kernel refuses, small
+            // pages do.
+            unsafe { libc::madvise(start.cast(), len, libc::MADV_HUGEPAGE) };
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = space;
+}
 
-    tracing::trace!(
-        "fill_block complete: {} compressible bytes (zeros)",
-        copy_len
-    );
+/// `total` bytes of fresh memory, not zeroed first, that `block` writes in blocks of `block_size` (the last may be shorter): on
+/// the calling thread, or on the pool of the library if `parallel`. `block` must write every byte it is given.
+fn fresh_blocks(
+    total: usize,
+    block_size: usize,
+    parallel: bool,
+    block: impl Fn((usize, &mut [MaybeUninit<u8>])) + Send + Sync,
+) -> Vec<u8> {
+    let mut fresh = Vec::<u8>::with_capacity(total);
+    let space = &mut fresh.spare_capacity_mut()[..total];
+    if total >= PARALLEL_MIN_BYTES {
+        ask_for_large_pages(space);
+    }
+    if parallel {
+        global_pool().install(|| space.par_chunks_mut(block_size).enumerate().for_each(block));
+    } else {
+        space.chunks_mut(block_size).enumerate().for_each(block);
+    }
+    // SAFETY: the blocks cover all `total` bytes, and every byte of a block was written.
+    unsafe { fresh.set_len(total) };
+    fresh
+}
+
+/// Write one piece of a block: its bytes `offset..offset + out.len()`.
+///
+/// The block is `block_len` bytes long and compresses by `compress`, evenly in all its parts (see `fill_compressible`). The bytes
+/// depend on the block's place, never on how the block is cut into pieces, and they are written straight into `out`: there is no
+/// temporary block.
+///
+/// `ub` is the number of the unique block: blocks with the same number and `seed_base` are identical (deduplication). The seed
+/// of the block is the scrambled `seed_base` plus `ub`, so objects with neighbouring seeds have no block in common.
+///
+/// `past_cache`: whether the data as a whole is too large for the caches (see `cache`).
+pub(crate) fn fill_block_piece(
+    out: &mut [MaybeUninit<u8>],
+    block_len: usize,
+    offset: usize,
+    ub: usize,
+    compress: usize,
+    seed_base: u64,
+    past_cache: bool,
+) {
+    debug_assert!(offset + out.len() <= block_len);
+    let seed = scramble(seed_base).wrapping_add(ub as u64);
+    if compress > 1 {
+        fill_compressible(out, seed, offset, block_len, compress, past_cache);
+    } else {
+        fill_uninit(out, seed, offset, past_cache);
+    }
+}
+
+/// Write a whole block that does not compress.
+fn fill_block(out: &mut [u8], ub: usize, seed_base: u64) {
+    let len = out.len();
+    fill_block_piece(as_uninit(out), len, 0, ub, 1, seed_base, false);
 }
 
 /// Generate per-call entropy from time + urandom
-fn generate_call_entropy() -> u64 {
+pub(crate) fn generate_call_entropy() -> u64 {
     let time_entropy = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -820,16 +767,14 @@ fn generate_call_entropy() -> u64 {
 //
 // docs/DESIGN_NUMERIC_DISTRIBUTIONS.md — added for mlcommons/storage#625.
 // These reuse the existing block-parallel Xoshiro256++ engine (fill_block)
-// for the underlying random bits, with dedup/compress always off (copy_len=0
-// always -- those parameters have no meaning for a numeric distribution).
+// for the underlying random bits, with dedup/compress always off (those parameters have no meaning for a numeric distribution).
 // =============================================================================
 
 /// Run `f` in parallel over `buf`'s `chunk_size`-sized chunks (enumerated).
 ///
 /// Honors `max_threads` by building a scoped thread pool only when the
-/// caller explicitly requests a specific thread count; `None` uses rayon's
-/// ambient/global pool directly with no per-call pool allocation, matching
-/// generate_data()'s existing non-NUMA batch-path convention.
+/// caller explicitly requests a specific thread count; `None` uses the
+/// library's own pool, like generate_data() without NUMA support.
 fn with_parallel_chunks_mut<F>(buf: &mut [u8], chunk_size: usize, max_threads: Option<usize>, f: F)
 where
     F: Fn(usize, &mut [u8]) + Sync,
@@ -848,9 +793,11 @@ where
             return;
         }
     }
-    buf.par_chunks_mut(chunk_size)
-        .enumerate()
-        .for_each(|(i, c)| f(i, c));
+    global_pool().install(|| {
+        buf.par_chunks_mut(chunk_size)
+            .enumerate()
+            .for_each(|(i, c)| f(i, c));
+    });
 }
 
 /// Fill `buf` (must be a multiple of 4 bytes) with uniformly-distributed
@@ -858,7 +805,7 @@ where
 ///
 /// Two parallel passes over `buf`:
 ///   1. Raw-entropy fill using the existing block-parallel engine
-///      (`fill_block`, `copy_len=0` — no dedup/compress).
+///      (`fill_block` — no dedup/compress).
 ///   2. IEEE-754 bit-mask conversion: mask each 4-byte group to its 23
 ///      mantissa bits, OR in the exponent bits for `[1.0, 2.0)`, subtract
 ///      1.0 for `[0.0, 1.0)`, then scale/shift by `(high - low)` and `low`.
@@ -883,7 +830,7 @@ pub fn fill_uniform_f32(buf: &mut [u8], low: f32, high: f32, config: &GeneratorC
         // Pass 1: raw entropy, reusing the existing engine.
         buf.par_chunks_mut(block_size)
             .enumerate()
-            .for_each(|(i, chunk)| fill_block(chunk, 0, 0, i as u64, call_entropy));
+            .for_each(|(i, chunk)| fill_block(chunk, i, call_entropy));
 
         // Pass 2: bit-mask conversion to uniform [low, high). Byte-array
         // (from_ne_bytes/to_ne_bytes) round-trip, not raw pointer casts —
@@ -907,7 +854,7 @@ pub fn fill_uniform_f32(buf: &mut [u8], low: f32, high: f32, config: &GeneratorC
             return;
         }
     }
-    run(buf);
+    global_pool().install(|| run(buf));
 }
 
 /// L2-normalize each `dim`-float32-wide row of `buf`, in place.
@@ -934,13 +881,13 @@ pub fn normalize_rows_f32(buf: &mut [u8], dim: usize, max_threads: Option<usize>
 
     let run = |row: &mut [u8]| {
         let mut sum_sq = 0f32;
-        for quad in row.chunks_exact(4) {
+        for quad in row.as_chunks::<4>().0 {
             let v = f32::from_ne_bytes([quad[0], quad[1], quad[2], quad[3]]);
             sum_sq += v * v;
         }
         if sum_sq > 0.0 {
             let norm = sum_sq.sqrt();
-            for quad in row.chunks_exact_mut(4) {
+            for quad in row.as_chunks_mut::<4>().0 {
                 let v = f32::from_ne_bytes([quad[0], quad[1], quad[2], quad[3]]);
                 let normalized = v / norm;
                 quad.copy_from_slice(&normalized.to_ne_bytes());
@@ -1145,55 +1092,114 @@ fn pin_thread_to_cores(core_ids: &[usize]) {
 //     2. RAYON_NUM_THREADS env var — standard Rayon convention
 //     3. CPU affinity mask — respects taskset / Docker --cpuset-cpus / cgroups
 //        (get_affinity_cpu_count() reads /proc/self/status on Linux)
-//     4. PID-file sibling count — counts live dgen processes in /tmp/dgen-<uid>/
+//     4. PID-file sibling count — counts active dgen processes in /tmp/dgen-<uid>/
 //        and divides the affinity CPU count accordingly
 //     5. Total system CPU count as final fallback
+//   With 3 to 5 all processes together get POOL_THREADS_MAX threads, but each at least POOL_THREADS_MIN: more are slower, on any
+//   machine, since the memory is the limit.
 //
 // PID-FILE DESIGN:
-//   On first DataGenerator::new(), we write /tmp/dgen-<euid>/<pid>.
-//   We count all files whose name-as-pid still has a live /proc/<pid>/ entry.
-//   Stale files (crashed processes) are automatically ignored.
-//   On clean exit (Drop or atexit) the file is removed.
-//   Two processes racing at startup both see n=1 briefly → both build a
-//   full-CPU pool → slight transient oversubscription for milliseconds,
-//   then they self-correct on the next init. "Somewhat wrong then right"
-//   is the correct trade-off, per the design intent.
+//   A process that makes large calls writes /tmp/dgen-<euid>/<pid> once a second (POOL_RECHECK), and counts the files of live
+//   processes that are not older than POOL_ACTIVE. So one that has become idle stops counting. Files of processes that are gone
+//   are removed by the others.
+//   Two processes racing at startup both see n=1 briefly, and correct it a second later.
 //
-// EXAMPLE: 8 Python DLIO processes on 64-CPU bare-metal host, no affinity set:
-//   Process 1 starts → n=1 → pool=64 threads
-//   Process 2 starts → n=2 → pool=32 threads  (its own new OnceLock)
-//   ...
-//   Process 8 starts → n=8 → pool=8 threads
-//   Each settled process holds an 8-thread pool; 8×8=64 OS threads on 64 CPUs.
+// EXAMPLE: 8 Python DLIO processes on a host with 64 CPUs or more, no affinity set: the first has 32 threads, and within a second
+// of the start of the last all have 4.
 
-static GLOBAL_POOL: OnceLock<Arc<rayon::ThreadPool>> = OnceLock::new();
+/// The pool of this process, and what it was made for.
+struct OwnPool {
+    pool: Arc<rayon::ThreadPool>,
+    threads: usize,
+    /// Processes that use the library, this one included
+    processes: usize,
+    process: u32,
+    checked: Instant,
+    /// So many threads could not be had, then.
+    refused: Option<(usize, Instant)>,
+}
+
+static GLOBAL_POOL: Mutex<Option<OwnPool>> = Mutex::new(None);
 
 /// Return a reference-counted handle to the process-global Rayon thread pool.
 ///
-/// Initialised exactly once (on first call) using the sizing heuristic above.
-/// All subsequent `DataGenerator` instances in the same process share this pool.
+/// Made when it is first needed. All `DataGenerator` instances in the same process share it. Other processes that use the library
+/// come and go, so they are counted again every POOL_RECHECK, and another number of threads means another pool. Whoever still
+/// has the old one can finish with it.
+///
+/// A process that was forked from one with a pool has none of its threads, and gets a pool of its own. (Not covered: a fork in the
+/// very moment in which another thread is in this function.)
 pub fn global_pool() -> Arc<rayon::ThreadPool> {
-    GLOBAL_POOL
-        .get_or_init(|| {
-            // Register PID file and count siblings first, so the pool size is right.
-            register_pid_file();
-            let n = compute_pool_size();
-            tracing::info!(
-                "dgen-data: global Rayon pool initialised with {} threads",
-                n
+    own_pool().0
+}
+
+/// The pool, and the number of processes that use the library.
+fn own_pool() -> (Arc<rayon::ThreadPool>, usize) {
+    let dir = pid_dir();
+    let mut current = GLOBAL_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let process = std::process::id();
+    if current.as_ref().is_some_and(|own| own.process != process) {
+        // Not dropped: that would talk to threads that this process does not have.
+        std::mem::forget(current.take());
+    }
+    if let Some(own) = current.as_mut() {
+        let recent = own.checked.elapsed() < POOL_RECHECK;
+        if !recent {
+            own.checked = Instant::now();
+            show_that_we_are_active(&dir);
+            own.processes = count_active_processes(&dir);
+        }
+        // To try costs the program the threads that it may still start, for a moment. So not again soon.
+        let refused = |wanted: usize| {
+            own.refused
+                .is_some_and(|(threads, at)| wanted >= threads && at.elapsed() < POOL_RETRY)
+        };
+        let keep = |wanted: usize| wanted == own.threads || refused(wanted);
+        if recent || keep(compute_pool_size(own.processes)) {
+            return (Arc::clone(&own.pool), own.processes);
+        }
+    } else {
+        show_that_we_are_active(&dir);
+    }
+    let processes = count_active_processes(&dir);
+    let threads = compute_pool_size(processes);
+    tracing::info!("dgen-data: global Rayon pool with {threads} threads");
+    let pool = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+        Ok(pool) => Arc::new(pool),
+        Err(e) => {
+            // This process may have no more threads. Then the pool it has must do.
+            let own = current
+                .as_mut()
+                .unwrap_or_else(|| panic!("failed to build dgen-data global Rayon pool: {e}"));
+            tracing::warn!(
+                "dgen-data: still {} threads and not {threads}: {e}",
+                own.threads
             );
-            Arc::new(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(n)
-                    .build()
-                    .expect("failed to build dgen-data global Rayon pool"),
-            )
-        })
-        .clone()
+            own.refused = Some((threads, Instant::now()));
+            return (Arc::clone(&own.pool), own.processes);
+        }
+    };
+    *current = Some(OwnPool {
+        pool: Arc::clone(&pool),
+        threads,
+        processes,
+        process,
+        checked: Instant::now(),
+        refused: None,
+    });
+    (pool, processes)
+}
+
+/// The share of a process of the threads that are of use, when so many processes use the library. The memory is what they share, and
+/// all together they use it best with POOL_THREADS_MAX threads, or one for each CPU if that is fewer. But none has less than
+/// POOL_THREADS_MIN, if it may use so many CPUs.
+fn threads_for(cpus: usize, processes: usize) -> usize {
+    let share = POOL_THREADS_MAX.min(cpus) / processes.max(1);
+    share.max(POOL_THREADS_MIN).min(cpus).max(1)
 }
 
 /// Compute how many threads the global pool should use.
-fn compute_pool_size() -> usize {
+fn compute_pool_size(siblings: usize) -> usize {
     // 1. Explicit override via DGEN_THREADS
     if let Ok(v) = std::env::var("DGEN_THREADS") {
         if let Ok(n) = v.trim().parse::<usize>() {
@@ -1216,8 +1222,7 @@ fn compute_pool_size() -> usize {
 
     // 3+4. CPU affinity ÷ sibling processes
     let affinity = get_affinity_cpu_count();
-    let siblings = count_sibling_processes().max(1);
-    let n = (affinity / siblings).max(1);
+    let n = threads_for(affinity, siblings);
     if siblings > 1 {
         tracing::info!(
             "dgen-data: pool size={} (affinity={} / siblings={})",
@@ -1260,62 +1265,40 @@ fn pid_dir_uid() -> String {
         .collect()
 }
 
-/// Write /tmp/dgen-<uid>/<pid> and schedule its removal on process exit.
-fn register_pid_file() {
-    let dir = pid_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return; // tmpfs not writable — silently skip
-    }
-    let path = dir.join(std::process::id().to_string());
-    let _ = std::fs::write(&path, b"");
-
-    // Schedule removal via a background thread that parks until program exit.
-    // We use a plain thread with a channel rather than std::panic::catch_unwind
-    // or atexit C-FFI to keep the code simple and safe.
-    let path_clone = path.clone();
-    std::thread::spawn(move || {
-        // Park indefinitely; the OS will deliver SIGTERM/SIGKILL at process exit,
-        // but for clean shutdowns the thread gets unparked by the Drop below.
-        // For crashed processes the file simply stays; count_sibling_processes()
-        // filters those out via /proc/<pid>/ liveness check.
-        std::thread::park();
-        let _ = std::fs::remove_file(&path_clone);
-    });
+/// Say that this process is using the library now: its file in `dir` gets the present time.
+fn show_that_we_are_active(dir: &std::path::Path) {
+    // Where that is not possible every process believes it is alone.
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(std::process::id().to_string()), b"1");
 }
 
-/// Count how many other dgen processes are currently running.
-/// Returns 1 (just us) when the pid directory is not usable.
-fn count_sibling_processes() -> usize {
-    let dir = pid_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return 1;
-    };
-    let our_pid = std::process::id().to_string();
-    let mut live = 0usize;
-    for entry in entries.flatten() {
+/// Count the processes that are using the library now, this one included: those whose files in `dir` are recent. One that made a large
+/// call some time ago and does something else since takes nothing from the others. (Neither does one that is inside a single call
+/// for longer than POOL_ACTIVE.)
+fn count_active_processes(dir: &std::path::Path) -> usize {
+    let ourselves = std::process::id().to_string();
+    let mut others = 0;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let pid_str = name.to_string_lossy();
-        if pid_str.as_ref() == our_pid {
-            live += 1; // count ourselves
+        let pid = name.to_string_lossy();
+        if pid.as_ref() == ourselves {
             continue;
         }
-        // Check liveness: /proc/<pid>/ must exist (Linux) or kill -0 succeeds.
-        #[cfg(target_os = "linux")]
-        {
-            if std::path::Path::new(&format!("/proc/{}/", pid_str)).exists() {
-                live += 1;
-            } else {
-                // Stale file — remove opportunistically
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            // Non-Linux: can't check /proc; count all files conservatively
-            live += 1;
+        // Before now or, if the clock was set back, after it
+        let distance = |t: SystemTime| t.elapsed().unwrap_or_else(|e| e.duration());
+        let written = entry.metadata().and_then(|m| m.modified());
+        let recent = written.is_ok_and(|t| distance(t) < POOL_ACTIVE);
+        // Elsewhere than on Linux there is only the time to go by.
+        let alive =
+            !cfg!(target_os = "linux") || std::path::Path::new("/proc").join(pid.as_ref()).exists();
+        if recent && alive {
+            others += 1;
+        } else if !recent && !alive {
+            // Nobody else would remove it.
+            let _ = std::fs::remove_file(entry.path());
         }
     }
-    live.max(1)
+    others + 1
 }
 
 // =============================================================================
@@ -1351,7 +1334,6 @@ pub struct DataGenerator {
     #[allow(dead_code)]
     compress_factor: usize,
     unique_blocks: usize,
-    copy_lens: Vec<usize>,
     call_entropy: u64,
     /// Block index at which the current seed epoch started.
     /// Resets to the current block whenever `set_seed()` is called.
@@ -1363,9 +1345,6 @@ pub struct DataGenerator {
 impl DataGenerator {
     /// Create new streaming generator
     pub fn new(config: GeneratorConfig) -> Self {
-        // ── Initialise the global Rayon pool (first caller wins, all others share) ──
-        let _pool = global_pool();
-
         // ── Validate and get effective block size (default 4 MB, max 32 MB) ─────
         let block_size = config
             .block_size
@@ -1387,48 +1366,13 @@ impl DataGenerator {
         let nblocks = total_size.div_ceil(block_size);
 
         let dedup_factor = config.dedup_factor.max(1);
-        // unique_blocks must be at least 1 to avoid modulo-by-zero; when size=0
-        // the generator immediately returns 0 from fill_chunk so copy_lens[0]
-        // is never accessed, but we still allocate one entry for safety.
+        // At least 1, or an object of size 0 would divide by zero.
         let unique_blocks = if nblocks == 0 {
             1
         } else if dedup_factor > 1 {
             ((nblocks as f64) / (dedup_factor as f64)).round().max(1.0) as usize
         } else {
             nblocks
-        };
-
-        // Calculate copy lengths
-        let (f_num, f_den) = if config.compress_factor > 1 {
-            (config.compress_factor - 1, config.compress_factor)
-        } else {
-            (0, 1)
-        };
-        // For objects smaller than one block, scale copy_len to the actual object
-        // size rather than the full block_size.  This ensures the requested
-        // compression ratio applies correctly to the bytes the caller will see,
-        // not to the (never-used) tail of a 1 MiB scratch buffer.
-        let effective_block_size = if total_size > 0 && total_size < block_size {
-            total_size
-        } else {
-            block_size
-        };
-        let floor_len = (f_num * effective_block_size) / f_den;
-        let rem = (f_num * effective_block_size) % f_den;
-
-        let copy_lens: Vec<usize> = {
-            let mut v = Vec::with_capacity(unique_blocks);
-            let mut err = 0;
-            for _ in 0..unique_blocks {
-                err += rem;
-                if err >= f_den {
-                    err -= f_den;
-                    v.push(floor_len + 1);
-                } else {
-                    v.push(floor_len);
-                }
-            }
-            v
         };
 
         // ── Entropy / seed ────────────────────────────────────────────────────
@@ -1450,7 +1394,6 @@ impl DataGenerator {
             dedup_factor,
             compress_factor: config.compress_factor,
             unique_blocks,
-            copy_lens,
             call_entropy,
             seed_epoch_start_block: 0,
             max_threads,
@@ -1462,8 +1405,9 @@ impl DataGenerator {
     ///
     /// Returns the number of bytes written. When this returns 0, generation is complete.
     ///
-    /// **Performance**: When buffer contains multiple blocks (>=8 MB), generation is parallelized
-    /// using rayon. Small buffers (<8 MB) use sequential generation to avoid threading overhead.
+    /// **Threads**: the calling thread does it alone, straight into `buf`, unless `buf` has at least
+    /// [`PARALLEL_MIN_BYTES`] and `max_threads` is above 1. A caller that has threads of its own (one for each object it
+    /// writes, say) should set `max_threads: Some(1)` and reuse its buffers.
     pub fn fill_chunk(&mut self, buf: &mut [u8]) -> usize {
         tracing::trace!(
             "fill_chunk called: pos={}/{}, buf_len={}",
@@ -1481,172 +1425,60 @@ impl DataGenerator {
         let to_write = buf.len().min(remaining);
         let chunk = &mut buf[..to_write];
 
-        // Determine number of blocks to generate
-        let start_block = self.current_pos / self.block_size;
-        let start_offset = self.current_pos % self.block_size;
-        let end_pos = self.current_pos + to_write;
-        let end_block = (end_pos - 1) / self.block_size;
-        let num_blocks = end_block - start_block + 1;
+        let parallel = self.max_threads > 1 && to_write >= PARALLEL_MIN_BYTES;
 
-        // Use parallel generation for large buffers (>=2 blocks), sequential for small
-        // This avoids rayon overhead for tiny chunks
-        const PARALLEL_THRESHOLD: usize = 2;
-
-        if num_blocks >= PARALLEL_THRESHOLD && self.max_threads > 1 {
-            // PARALLEL PATH: Generate all blocks in parallel
-            self.fill_chunk_parallel(chunk, start_block, start_offset, num_blocks)
-        } else {
-            // SEQUENTIAL PATH: Generate blocks one at a time (small buffers or single-threaded)
-            self.fill_chunk_sequential(chunk, start_block, start_offset, num_blocks)
-        }
-    }
-
-    /// Sequential fill for small buffers
-    #[inline]
-    fn fill_chunk_sequential(
-        &mut self,
-        chunk: &mut [u8],
-        start_block: usize,
-        start_offset: usize,
-        num_blocks: usize,
-    ) -> usize {
-        let mut offset = 0;
-
-        for i in 0..num_blocks {
-            let block_idx = start_block + i;
-            let block_offset = if i == 0 { start_offset } else { 0 };
-            let remaining_in_block = self.block_size - block_offset;
-            let to_copy = remaining_in_block.min(chunk.len() - offset);
-
-            // epoch_offset is relative to the last set_seed() call.
-            // ub = epoch_offset % unique_blocks ensures:
-            //   - dedup: blocks N * unique_blocks apart share the same ub (same content)
-            //   - stripe reproducibility: ub resets to 0 after each set_seed()
-            let epoch_offset = block_idx.saturating_sub(self.seed_epoch_start_block);
-            let ub = epoch_offset % self.unique_blocks;
-
-            let mut block_buf = vec![
-                0u8;
-                self.block_size.min(
-                    if self.total_size > 0 && self.total_size < self.block_size {
-                        self.total_size
-                    } else {
-                        self.block_size
-                    },
-                )
-            ];
-            let actual_block_size = block_buf.len();
-            fill_block(
-                &mut block_buf,
-                ub,
-                self.copy_lens[ub].min(actual_block_size),
-                ub as u64,
-                self.call_entropy,
-            );
-
-            // Copy needed portion
-            chunk[offset..offset + to_copy]
-                .copy_from_slice(&block_buf[block_offset..block_offset + to_copy]);
-
-            offset += to_copy;
-        }
-
-        let to_write = offset;
-        self.current_pos += to_write;
-
-        tracing::debug!(
-            "fill_chunk_sequential: generated {} blocks ({} MiB) for {} byte chunk",
-            num_blocks,
-            num_blocks * 4,
-            to_write
-        );
-
-        to_write
-    }
-
-    /// Parallel fill for large buffers (uses process-global Rayon thread pool — zero copy)
-    fn fill_chunk_parallel(
-        &mut self,
-        chunk: &mut [u8],
-        start_block: usize,
-        start_offset: usize,
-        num_blocks: usize,
-    ) -> usize {
-        use rayon::prelude::*;
-
-        let thread_pool = global_pool();
-
-        let call_entropy = self.call_entropy;
-        let copy_lens = &self.copy_lens;
-        let unique_blocks = self.unique_blocks;
+        // Cut the chunk at the block boundaries of the stream, which are not those of the chunk when it starts partway
+        // through a block.
         let block_size = self.block_size;
-        let seed_epoch_start_block = self.seed_epoch_start_block;
-        let total_size = self.total_size;
-        // For sub-block objects, compress relative to actual object size.
-        let actual_block_size = if total_size > 0 && total_size < block_size {
-            total_size
+        let start = self.current_pos;
+        let first_len = (block_size - start % block_size).min(to_write);
+        let (first, rest) = as_uninit(chunk).split_at_mut(first_len);
+        self.fill_piece(first, start, false);
+        let at = |i: usize| start + first_len + i * block_size;
+        if parallel {
+            let (pool, processes) = own_pool();
+            let past_cache = cache::too_large(to_write, processes);
+            pool.install(|| {
+                rest.par_chunks_mut(block_size)
+                    .enumerate()
+                    .for_each(|(i, piece)| self.fill_piece(piece, at(i), past_cache))
+            });
         } else {
-            block_size
-        };
+            for (i, piece) in rest.chunks_mut(block_size).enumerate() {
+                self.fill_piece(piece, at(i), false);
+            }
+        }
 
-        // ZERO-COPY: Generate directly into output buffer using par_chunks_mut
-        thread_pool.install(|| {
-            chunk
-                .par_chunks_mut(block_size)
-                .enumerate()
-                .for_each(|(i, block_chunk)| {
-                    let block_idx = start_block + i;
-                    // epoch_offset resets to 0 at each set_seed() call.
-                    // ub = epoch_offset % unique_blocks: same ub within an epoch
-                    // means identical block content (dedup) and the epoch reset
-                    // means stripes are reproducible across stream positions.
-                    let epoch_offset = block_idx.saturating_sub(seed_epoch_start_block);
-                    let ub = epoch_offset % unique_blocks;
-
-                    // Handle first block with offset
-                    if i == 0 && start_offset > 0 {
-                        let mut temp = vec![0u8; actual_block_size];
-                        fill_block(
-                            &mut temp,
-                            ub,
-                            copy_lens[ub].min(actual_block_size),
-                            ub as u64,
-                            call_entropy,
-                        );
-                        let copy_len = actual_block_size
-                            .saturating_sub(start_offset)
-                            .min(block_chunk.len());
-                        block_chunk[..copy_len]
-                            .copy_from_slice(&temp[start_offset..start_offset + copy_len]);
-                    } else {
-                        let actual_len = block_chunk.len().min(block_size);
-                        fill_block(
-                            &mut block_chunk[..actual_len],
-                            ub,
-                            copy_lens[ub].min(actual_len),
-                            ub as u64,
-                            call_entropy,
-                        );
-                    }
-                });
-        });
-
-        let to_write = chunk.len();
         self.current_pos += to_write;
-
-        tracing::debug!(
-            "fill_chunk_parallel: ZERO-COPY generated {} blocks ({} MiB) for {} byte chunk",
-            num_blocks,
-            num_blocks * 4,
-            to_write
-        );
-
         to_write
+    }
+
+    /// Write the bytes of the stream from `at` on. They must lie in one block.
+    fn fill_piece(&self, out: &mut [MaybeUninit<u8>], at: usize, past_cache: bool) {
+        // The epoch restarts at every set_seed(), so that a stripe has the same bytes wherever in the stream it is. Blocks
+        // with the same `ub` within an epoch are identical (deduplication).
+        let ub =
+            (at / self.block_size).saturating_sub(self.seed_epoch_start_block) % self.unique_blocks;
+        let offset = at % self.block_size;
+        // The last block, or the only one, may be shorter.
+        let block_len = self.block_size.min(self.total_size - (at - offset));
+        let compress = self.compress_factor.max(1);
+        fill_block_piece(
+            out,
+            block_len,
+            offset,
+            ub,
+            compress,
+            self.call_entropy,
+            past_cache,
+        );
     }
 
     /// Reset generator to start
     pub fn reset(&mut self) {
         self.current_pos = 0;
+        // Left where set_seed() put it, it would make all blocks before it the same.
+        self.seed_epoch_start_block = 0;
     }
 
     /// Get current position
@@ -1749,6 +1581,61 @@ impl DataGenerator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_processes_that_are_active_now_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(count_active_processes(&dir.path().join("none")), 1);
+        show_that_we_are_active(dir.path());
+        assert_eq!(count_active_processes(dir.path()), 1);
+        // A process that surely lives: the one that started this one.
+        let parent = dir
+            .path()
+            .join(std::os::unix::process::parent_id().to_string());
+        std::fs::write(&parent, b"1").unwrap();
+        assert_eq!(count_active_processes(dir.path()), 2);
+        let set = |file: &std::path::Path, time: SystemTime| {
+            let file = std::fs::File::options().write(true).open(file).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let long_ago = SystemTime::now() - 2 * POOL_ACTIVE;
+        for time in [long_ago, SystemTime::now() + 100 * POOL_ACTIVE] {
+            set(&parent, time);
+            assert_eq!(count_active_processes(dir.path()), 1);
+        }
+        assert!(parent.exists());
+        // One that is gone; no process has such a number.
+        let gone = dir.path().join("4194999");
+        std::fs::write(&gone, b"1").unwrap();
+        assert_eq!(count_active_processes(dir.path()), 1);
+        set(&gone, long_ago);
+        assert_eq!(count_active_processes(dir.path()), 1);
+        assert!(!gone.exists());
+    }
+
+    #[test]
+    fn the_pool_suits_machines_of_any_size() {
+        for (cpus, processes, threads) in [
+            (1, 1, 1),
+            (8, 1, 8),
+            (8, 4, 2),
+            (4, 8, 2),
+            (1, 8, 1),
+            (96, 200, 2),
+            (64, 8, 4),
+            (576, 2, 16),
+            (576, 16, 2),
+            (576, 64, 2),
+            (96, 1, 32),
+            (576, 1, 32),
+        ] {
+            assert_eq!(
+                threads_for(cpus, processes),
+                threads,
+                "{cpus} CPUs, {processes} processes"
+            );
+        }
+    }
 
     fn init_tracing() {
         use tracing_subscriber::{fmt, EnvFilter};

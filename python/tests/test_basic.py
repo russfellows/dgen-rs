@@ -9,7 +9,7 @@ def test_simple_generation():
     size = 1024 * 1024  # 1 MiB
     data = dgen_py.generate_data(size)
     
-    assert isinstance(data, bytes)
+    assert memoryview(data).readonly  # a view of the data, not a copy
     # Size may be rounded up to block size
     assert len(data) >= size
 
@@ -19,7 +19,7 @@ def test_dedup_ratio():
     size = 10 * 1024 * 1024  # 10 MiB
     data = dgen_py.generate_data(size, dedup_ratio=2.0)
     
-    assert isinstance(data, bytes)
+    assert memoryview(data).readonly  # a view of the data, not a copy
     assert len(data) >= size
 
 
@@ -28,7 +28,7 @@ def test_compress_ratio():
     size = 10 * 1024 * 1024  # 10 MiB
     data = dgen_py.generate_data(size, compress_ratio=3.0)
     
-    assert isinstance(data, bytes)
+    assert memoryview(data).readonly  # a view of the data, not a copy
     assert len(data) >= size
 
 

@@ -2,6 +2,103 @@
 
 All notable changes to dgen-rs/dgen-py will be documented in this file.
 
+## [0.4.0] - unreleased
+
+### Changed
+
+- **Random data is made straight in the caller's memory, 8 streams at a time.** The generator is still xoshiro256++, now with
+  8 independent streams side by side, so that one AVX-512 or AVX2 instruction advances all of them (chosen at run time;
+  without either the same bytes come from plain code). There is no temporary block, no second copy and no zeroing first
+  (issue #12). On one core of a current server CPU, 4 MiB buffers: 44 GB/s instead of 4.
+- **The same seed gives other bytes than in 0.3.0.** They are the same on every CPU, for any number of threads, and however
+  a stream is cut into calls.
+- **Compressible data compresses evenly.** With a compression ratio above 1 every piece of 4 KiB now has its share of random bytes
+  and its share of zeros. Before, all zeros were at the end of each block of 1 MiB: at 2:1, storage that compresses in units of
+  up to 512 KiB found units of zeros alone, which many systems do not store at all, and units that did not compress.
+- **Threads only where they help.** A call for less than 32 MiB (`constants::PARALLEL_MIN_BYTES`) that names no NUMA node is
+  done by the calling thread, also in builds with the `numa` feature (which started a new pool for every call: 25 ms each on
+  a machine with 96 CPUs). Waking a pool for each buffer cost far more CPU time than the data on machines with hundreds of CPUs: a
+  storage benchmark that wrote 4 MiB objects spent 87% of its CPU time on idle pool threads looking for work. The
+  library's own pool is started when it is first needed, not by every generator.
+- **At most 32 threads of its own**, unless `DGEN_THREADS` says otherwise, for all functions, and all processes that make large calls
+  at the time share them (at least 2 each). They are counted again every second, not only at the start, and idle ones do not count.
+  More are slower. (Not so for `generate_data` in builds with `numa`, which pins a thread to each CPU.)
+- **`fill_chunk` writes data that is too large for the caches past them** (streaming stores), if one call is larger than three
+  level 3 caches, or if the calls of all processes together are larger than twice all of them. Only calls that use the library's
+  own threads do so, those of 32 MiB and more. One process with calls of 512 MiB goes from 65 to 380 GB/s on a machine with 576 CPUs.
+- **1 to 64 processes at once**, total speed with default settings (averages of three runs). On a server with 576 CPUs and 768 MiB of L3
+  cache, calls of 64 MiB:
+
+  | Processes | v0.3.0 | CPUs busy | v0.4.0 | CPUs busy | Speedup |
+  |:---:|:---:|:---:|:---:|:---:|:---:|
+  | 1 | 50 GB/s | 550 | **177 GB/s** | **32** | 3.5× |
+  | 2 | 73 GB/s | 528 | **225 GB/s** | **30** | 3.1× |
+  | 4 | 166 GB/s | 530 | **438 GB/s** | **28** | 2.6× |
+  | 8 | 256 GB/s | 508 | **549 GB/s** | **29** | 2.1× |
+  | 16 | 494 GB/s | 511 | **762 GB/s** | **30** | 1.5× |
+  | 32 | 474 GB/s | 498 | **812 GB/s** | **60** | 1.7× |
+  | 64 | 443 GB/s | 496 | **791 GB/s** | **120** | 1.8× |
+
+  Calls of 4 MiB:
+
+  | Processes | v0.3.0 | CPUs busy | v0.4.0 | CPUs busy | Speedup |
+  |:---:|:---:|:---:|:---:|:---:|:---:|
+  | 1 | 12 GB/s | 194 | **44 GB/s** | **1** | 3.7× |
+  | 2 | 35 GB/s | 279 | **89 GB/s** | **2** | 2.5× |
+  | 4 | 88 GB/s | 327 | **178 GB/s** | **4** | 2.0× |
+  | 8 | 197 GB/s | 350 | **355 GB/s** | **8** | 1.8× |
+  | 16 | 409 GB/s | 389 | **710 GB/s** | **16** | 1.7× |
+  | 32 | 626 GB/s | 411 | **1,417 GB/s** | **32** | 2.3× |
+  | 64 | 1,121 GB/s | 426 | **2,813 GB/s** | **64** | 2.5× |
+
+  On a server with 96 CPUs and 90 MiB of L3 cache, calls of 64 MiB:
+
+  | Processes | v0.3.0 | CPUs busy | v0.4.0 | CPUs busy | Speedup |
+  |:---:|:---:|:---:|:---:|:---:|:---:|
+  | 1 | 106 GB/s | 93 | **101 GB/s** | **27** | 1.0× |
+  | 2 | 98 GB/s | 87 | **88 GB/s** | **26** | 0.9× |
+  | 4 | 50 GB/s | 78 | **72 GB/s** | **29** | 1.4× |
+  | 8 | 46 GB/s | 84 | **84 GB/s** | **30** | 1.8× |
+  | 16 | 48 GB/s | 87 | **84 GB/s** | **31** | 1.8× |
+  | 32 | 55 GB/s | 91 | **83 GB/s** | **60** | 1.5× |
+  | 64 | 61 GB/s | 96 | **90 GB/s** | **94** | 1.5× |
+
+  Calls of 4 MiB. The last row is slower than before: the data of all processes together no longer fits in the caches.
+
+  | Processes | v0.3.0 | CPUs busy | v0.4.0 | CPUs busy | Speedup |
+  |:---:|:---:|:---:|:---:|:---:|:---:|
+  | 1 | 8 GB/s | 8 | **25 GB/s** | **1** | 3.1× |
+  | 2 | 14 GB/s | 15 | **50 GB/s** | **2** | 3.6× |
+  | 4 | 26 GB/s | 25 | **99 GB/s** | **4** | 3.8× |
+  | 8 | 51 GB/s | 39 | **196 GB/s** | **8** | 3.8× |
+  | 16 | 238 GB/s | 78 | **394 GB/s** | **16** | 1.7× |
+  | 32 | 299 GB/s | 89 | **484 GB/s** | **32** | 1.6× |
+  | 64 | 165 GB/s | 89 | **113 GB/s** | **64** | 0.7× |
+
+- Large new buffers (32 MiB and more) ask the kernel for large pages.
+- A generator for a very long stream no longer makes a table of all its blocks first (8 GB of memory for a stream of 1 PB).
+- Seeds are scrambled before use: buffers and objects whose seeds are counted up, or spread with a constant, share no data.
+  Before, an object with seed 1001 had all blocks but one in common with the one with seed 1000.
+- `RollingPool` overwrites its 1 MiB buffer when it is used up and no window of it is alive, instead of taking new memory each
+  time. Windows of 4 KiB and more lie on a page boundary, so that direct I/O takes them without a copy.
+
+### Added
+
+- Wheels for Python 3.14.
+- `rust-version`: Rust 1.89 or newer is needed (for the AVX-512 instructions).
+- `fill_random(buf, seed)`: overwrite a buffer that the caller keeps and reuses, on the calling thread. No allocation.
+
+### Fixed
+
+- A process forked after the library had started its threads hung in its first large call (issue #10). It gets threads of its own.
+- `RollingPool` with a compression ratio above 1 cut its windows from one block, whose zeros are all at the end. So at 2:1 every
+  second object of up to 512 KiB was all zeros, all of them equal, and the others did not compress at all. Now each window has its
+  own random bytes and its own share of zeros.
+- A multi-threaded `fill_chunk` that started partway through a block left bytes unwritten and gave other data than the same
+  stream in one call (issue #11).
+- The compression ratio was too low for objects whose last block is a partial one: 3.0 instead of 4 for 1.5 MiB.
+- `reset()` after a `set_seed()` partway through a stream made the first blocks all the same.
+
 ## [0.3.0] - 2026-07-10
 
 ### Added

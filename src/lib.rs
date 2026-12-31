@@ -5,7 +5,7 @@
 //! High-performance random data generation with controllable deduplication and compression
 //!
 //! This library provides:
-//! - Xoshiro256++ RNG for high-speed data generation (5-15 GB/s per core)
+//! - Xoshiro256++ RNG for high-speed data generation (8 streams side by side, tens of GB/s per core with AVX2 or AVX-512)
 //! - Controllable deduplication ratios (1:1 to N:1)
 //! - Controllable compression ratios (1:1 to N:1)
 //! - NUMA-aware parallel generation (optional)
@@ -28,7 +28,9 @@
 //! ```
 
 // Core modules
+mod cache;
 pub mod constants;
+pub mod fill;
 pub mod generator;
 pub mod rolling_pool;
 
@@ -45,6 +47,7 @@ pub mod numa;
 mod python_api;
 
 // Re-export main API
+pub use fill::fill_random;
 pub use generator::{
     fill_uniform_f32, generate_data, generate_data_simple, generate_uniform_vectors_data,
     global_pool, normalize_rows_f32, DataBuffer, DataGenerator, GenerationMethod, GeneratorConfig,

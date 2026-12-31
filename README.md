@@ -2,16 +2,21 @@
 
 **The world's fastest Python random data generator — NUMA-aware, zero-copy, with configurable deduplication and compression ratios**
 
-[![Version](https://img.shields.io/badge/version-0.3.0-blue)](https://pypi.org/project/dgen-py/)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue)](https://pypi.org/project/dgen-py/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/dgen-py)](https://pypi.org/project/dgen-py/)
 [![Python Version](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org)
-[![Tests](https://img.shields.io/badge/tests-63%20passing-success)](https://github.com/russfellows/dgen-rs)
+[![Tests](https://img.shields.io/badge/tests-108%20passing-success)](https://github.com/russfellows/dgen-rs)
 
 ## Features
 
+- **Up to 5× faster per thread, no tuning** (v0.4.0): 25 to 44 GB/s on one CPU, with 8 random streams side by side (AVX-512, AVX2 or plain code, chosen at run time) written straight into the caller's buffer
+- **Many processes at once** (v0.4.0): 1 to 64 processes share the threads that are of use, so 64 processes with large calls make 791 GB/s on a 576-CPU server instead of 443, and with small calls 2,813 instead of 1,121. See [the measurements](#many-processes-at-once--v040)
+- **Even compression** (v0.4.0): every 4 KiB of the data has the `compress_ratio` that was asked, whatever unit the storage compresses in
+- **Safe with `fork`** (v0.4.0): worker processes that `multiprocessing` forks no longer hang in large calls. Python 3.11 to 3.14
+- **New in Rust** (v0.4.0): `fill_random(buf, seed)` for buffers that are reused. The same seed gives other bytes than v0.3.0. See [CHANGELOG.md](CHANGELOG.md)
 - **Numeric Distributions** (v0.3.0): `generate_uniform()`, `normalize_rows()`, `generate_uniform_vectors()` — parallel uniform float32 generation and L2 row normalization in Rust, up to **28× faster end-to-end** than NumPy for ML/vector-database workloads (embeddings, ANN indexes)
-- **Global Thread Pool** (v0.2.4): process-global `OnceLock<ThreadPool>` shared across all callers; auto-sizes via sibling-process detection so concurrent callers never spawn too many OS threads
+- **Global Thread Pool** (v0.2.4): process-global thread pool shared across all callers; auto-sizes via sibling-process detection so concurrent callers never spawn too many OS threads
 - **Zero-Copy Slices** (v0.2.3) Using a Rolling Pool / BufferPool: zero-copy slices from a pre-generated 1 MB block — 16× speedup for 64 KB objects; `generate_buffer()` uses it automatically
 - **Bulk Memory Allocation** (v0.2.0): `create_bytearrays()` is 1,280× faster than Python list comprehension for pre-generating large buffer sets
 - **Dynamic Reseeding** (v0.1.7): `set_seed()` resets or alternates data streams without recreating `Generator`
@@ -40,7 +45,7 @@ NumPy, the most common Python data generator tops out around 2 GB/s with multipl
 
 - **50× faster than the best NumPy**, **203× faster than `os.urandom`** on a 24 vCPU VM - Up to 200x on 128+ CPU cores
 - **3,000× less memory** at scale (32 MB working set vs. 100 GB for a 100 GB dataset)
-- **Dgen-Py achieves up to 300 GB/s** on large Gen5 CPU systems with 64 cores or more
+- **One process achieves up to 380 GB/s** on a large server (v0.4.0), and many processes up to 2,800 GB/s: see [Many Processes at Once](#many-processes-at-once--v040)
 - **Only dgen-py** supports `dedup_ratio` and `compress_ratio` — `os.urandom` and NumPy always produce max-entropy data, making it unsuitable for realistic storage workload testing
 
 ---
@@ -79,7 +84,7 @@ import dgen_py
 import numpy as np
 
 # ── 1. Streaming ────────────────────────────────────────────────────────────
-# Generates any amount of data with constant 32 MB memory, all cores used.
+# Generates any amount of data with constant 32 MB memory, with several threads.
 gen = dgen_py.Generator(size=100 * 1024**3)   # 100 GB total
 buf = bytearray(gen.chunk_size)                # allocate one 32 MB reusable buffer
 
@@ -141,10 +146,34 @@ See [API Usage](#api-usage) below for detailed options on each pattern.
 
 Three patterns cover the main scaling scenarios. Choose based on object size and concurrency.
 
-### Pattern 1 — Streaming: one process, all cores (`Generator + fill_chunk`)
+### Choosing the Call Size
+
+The call size is the size of the buffer that you pass to `fill_chunk()` (in Rust, the length of the slice). There is no other setting:
+
+```python
+buf = bytearray(4 * 1024**2)     # calls of 4 MiB
+buf = bytearray(64 * 1024**2)    # calls of 64 MiB
+gen.fill_chunk(buf)              # fills the whole buffer
+```
+
+| | Below 32 MiB | 32 MiB and more |
+|---|---|---|
+| Threads | only the calling thread | up to 32, shared with other busy processes |
+| Where the data ends up | usually still in the caches | mostly in main memory |
+| Best for | many processes or threads | one or a few processes |
+
+- **One or a few processes:** use 64 MiB or more.
+- **Many processes, such as data loaders or MPI ranks:** use about 4 MiB.
+- `gen.chunk_size` is 32 MiB unless you set it. That suits a single process, but not many at once.
+- The call size does not change the data: the same seed gives the same bytes. Each caller needs memory for a buffer of that size.
+
+With 1 process, calls of 64 MiB are 4× as fast as calls of 4 MiB; with 64 processes, calls of 4 MiB are up to 3.6× as fast. See
+[Many Processes at Once](#many-processes-at-once--v040) for the measurements.
+
+### Pattern 1 — Streaming: one process, several threads (`Generator + fill_chunk`)
 
 One `Generator` per process with `max_threads=None`. The global Rayon pool parallelises
-each `fill_chunk()` call across all cores using 1 MiB Xoshiro256++ blocks.
+each `fill_chunk()` call of 32 MiB or more across up to 32 threads (v0.4.0) using 1 MiB Xoshiro256++ blocks.
 Best for large objects and single-process bulk generation.
 
 ```python
@@ -153,7 +182,7 @@ gen = dgen_py.Generator(
     dedup_ratio=1.0,         # 1.0 = no dedup, 2.0 = 2:1, i.e. 50% of data is duplicate, etc.
     compress_ratio=1.0,      # 1.0 = incompressible, 2.0 = 2:1 compressible
     numa_mode="auto",        # auto-detect topology
-    max_threads=None,        # use all available cores
+    max_threads=None,        # up to 32 threads, shared with other processes
     # chunk_size=64*1024**2  # optional: override default 32 MB
 )
 buf = bytearray(gen.chunk_size)
@@ -188,7 +217,7 @@ while generating:
     output.write(buf)
 ```
 
-**Aggregate throughput (28-core Xeon, 8 MiB objects, 5 s):**
+**Aggregate throughput (28-core Xeon, 8 MiB objects, 5 s, v0.2.4; for v0.4.0 see [Many Processes at Once](#many-processes-at-once--v040)):**
 
 | N processes | Aggregate | Per-process |
 |:-----------:|:---------:|:-----------:|
@@ -373,6 +402,8 @@ Choose based on the workload you are testing — not performance:
 | 2.0 | 2:1 compressible (text, logs) | Realistic mixed workloads |
 | 4.0+ | Highly compressible | Dedup/compress stress tests |
 
+The ratio holds in every 4 KiB of the data (v0.4.0), so storage finds it whatever unit it compresses in.
+
 `compress_ratio=2.0` generates data ~30–50% faster (more zero bytes) but inflates
 storage efficiency metrics if compression is enabled on the target system.
 `dedup_ratio` has < 1% performance variance.
@@ -389,6 +420,11 @@ by all callers.
 2. `RAYON_NUM_THREADS` env var
 3. `cpu_affinity ÷ live_sibling_dgen_processes` — PID files in `/tmp/dgen-<uid>/`
 4. Total logical CPUs (fallback)
+
+Since v0.4.0, with 3 and 4 all processes that make large calls at the time share 32 threads, but have at least 2 each. They are
+counted again every second, and a process that has been idle for 3 seconds does not count. More threads are slower, also on machines
+with hundreds of CPUs. A call for less than 32 MiB is done by the calling thread alone, at some 25 to 45 GB/s.
+See [Many Processes at Once](#many-processes-at-once--v040) for what 1 to 64 processes achieve.
 
 **Concurrency benchmark (28-core Xeon, 8 MiB objects, 5 s):**
 
@@ -435,6 +471,105 @@ for the complete multi-process implementation.
 ---
 
 ## Performance
+
+### Many Processes at Once — v0.4.0
+
+Total speed of 1 to 64 processes that each overwrite a buffer of their own with `fill_chunk()`, with default settings. Averages of
+three runs, incompressible data.
+
+**Which call size is faster? (v0.4.0)** Few processes gain from large calls, many from small ones. The faster one is in bold. See also
+[Choosing the Call Size](#choosing-the-call-size).
+
+Large server (576 CPUs): large calls up to 16 processes, small calls from 32.
+
+| Processes | 64 MiB calls | 4 MiB calls |
+|:---:|:---:|:---:|
+| 1 | **177 GB/s**, 32 CPUs | 44 GB/s, 1 CPU |
+| 2 | **225 GB/s**, 30 CPUs | 89 GB/s, 2 CPUs |
+| 4 | **438 GB/s**, 28 CPUs | 178 GB/s, 4 CPUs |
+| 8 | **549 GB/s**, 29 CPUs | 355 GB/s, 8 CPUs |
+| 16 | **762 GB/s**, 30 CPUs | 710 GB/s, 16 CPUs |
+| 32 | 812 GB/s, 60 CPUs | **1,417 GB/s**, 32 CPUs |
+| 64 | 791 GB/s, 120 CPUs | **2,813 GB/s**, 64 CPUs |
+
+Smaller server (96 CPUs): large calls up to 2 processes, small calls from 4.
+
+| Processes | 64 MiB calls | 4 MiB calls |
+|:---:|:---:|:---:|
+| 1 | **101 GB/s**, 27 CPUs | 25 GB/s, 1 CPU |
+| 2 | **88 GB/s**, 26 CPUs | 50 GB/s, 2 CPUs |
+| 4 | 72 GB/s, 29 CPUs | **99 GB/s**, 4 CPUs |
+| 8 | 84 GB/s, 30 CPUs | **196 GB/s**, 8 CPUs |
+| 16 | 84 GB/s, 31 CPUs | **394 GB/s**, 16 CPUs |
+| 32 | 83 GB/s, 60 CPUs | **484 GB/s**, 32 CPUs |
+| 64 | 90 GB/s, 94 CPUs | **113 GB/s**, 64 CPUs |
+
+A large call uses several threads, so one process alone gets more. But its data goes to memory, whose speed all processes share. The data
+of small calls stays in the caches, and each process adds the full speed of its CPU, until the caches are full. Small calls also need
+fewer CPUs for the same speed.
+
+The same measurements, compared with v0.3.0:
+
+**Large server: 2 sockets, 288 cores / 576 CPUs, 768 MiB of L3 cache**
+
+Calls of 64 MiB (the library's own threads, shared by all processes):
+
+| Processes | v0.3.0 | CPUs busy | v0.4.0 | CPUs busy | Speedup |
+|:---:|:---:|:---:|:---:|:---:|:---:|
+| 1 | 50 GB/s | 550 | **177 GB/s** | **32** | 3.5× |
+| 2 | 73 GB/s | 528 | **225 GB/s** | **30** | 3.1× |
+| 4 | 166 GB/s | 530 | **438 GB/s** | **28** | 2.6× |
+| 8 | 256 GB/s | 508 | **549 GB/s** | **29** | 2.1× |
+| 16 | 494 GB/s | 511 | **762 GB/s** | **30** | 1.5× |
+| 32 | 474 GB/s | 498 | **812 GB/s** | **60** | 1.7× |
+| 64 | 443 GB/s | 496 | **791 GB/s** | **120** | 1.8× |
+
+Calls of 4 MiB (each process uses only its calling thread):
+
+| Processes | v0.3.0 | CPUs busy | v0.4.0 | CPUs busy | Speedup |
+|:---:|:---:|:---:|:---:|:---:|:---:|
+| 1 | 12 GB/s | 194 | **44 GB/s** | **1** | 3.7× |
+| 2 | 35 GB/s | 279 | **89 GB/s** | **2** | 2.5× |
+| 4 | 88 GB/s | 327 | **178 GB/s** | **4** | 2.0× |
+| 8 | 197 GB/s | 350 | **355 GB/s** | **8** | 1.8× |
+| 16 | 409 GB/s | 389 | **710 GB/s** | **16** | 1.7× |
+| 32 | 626 GB/s | 411 | **1,417 GB/s** | **32** | 2.3× |
+| 64 | 1,121 GB/s | 426 | **2,813 GB/s** | **64** | 2.5× |
+
+**Smaller server: 2 sockets, 48 cores / 96 CPUs, 90 MiB of L3 cache**
+
+Calls of 64 MiB:
+
+| Processes | v0.3.0 | CPUs busy | v0.4.0 | CPUs busy | Speedup |
+|:---:|:---:|:---:|:---:|:---:|:---:|
+| 1 | 106 GB/s | 93 | **101 GB/s** | **27** | 1.0× |
+| 2 | 98 GB/s | 87 | **88 GB/s** | **26** | 0.9× |
+| 4 | 50 GB/s | 78 | **72 GB/s** | **29** | 1.4× |
+| 8 | 46 GB/s | 84 | **84 GB/s** | **30** | 1.8× |
+| 16 | 48 GB/s | 87 | **84 GB/s** | **31** | 1.8× |
+| 32 | 55 GB/s | 91 | **83 GB/s** | **60** | 1.5× |
+| 64 | 61 GB/s | 96 | **90 GB/s** | **94** | 1.5× |
+
+Calls of 4 MiB:
+
+| Processes | v0.3.0 | CPUs busy | v0.4.0 | CPUs busy | Speedup |
+|:---:|:---:|:---:|:---:|:---:|:---:|
+| 1 | 8 GB/s | 8 | **25 GB/s** | **1** | 3.1× |
+| 2 | 14 GB/s | 15 | **50 GB/s** | **2** | 3.6× |
+| 4 | 26 GB/s | 25 | **99 GB/s** | **4** | 3.8× |
+| 8 | 51 GB/s | 39 | **196 GB/s** | **8** | 3.8× |
+| 16 | 238 GB/s | 78 | **394 GB/s** | **16** | 1.7× |
+| 32 | 299 GB/s | 89 | **484 GB/s** | **32** | 1.6× |
+| 64 | 165 GB/s | 89 | **113 GB/s** | **64** | 0.7× |
+
+- **Calls below 32 MiB scale with the processes**, one CPU each, as long as the data fits in the caches: 44 GB/s for each process on the
+  large server, up to 2.8 TB/s in all.
+- **Calls of 32 MiB and more share 32 threads** between all processes that make such calls at the time (at least 2 each). More
+  threads only get in each other's way at the memory.
+- **Data that outgrows the L3 cache is written past it.** That is why 64 processes are as fast as 16 on the large server. One process
+  that makes calls of 512 MiB went from 65 to 380 GB/s there.
+- **The memory sets the limit on the smaller server**, at some 80 to 90 GB/s for large calls. One or two processes with calls of 64 MiB are
+  about as fast there as with v0.3.0, on a third of the CPUs. One case is slower: 64 processes with calls of 4 MiB, more than its caches hold.
 
 ### Streaming Comparison vs Common Alternatives
 

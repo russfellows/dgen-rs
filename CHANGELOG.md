@@ -2,6 +2,15 @@
 
 All notable changes to dgen-rs/dgen-py will be documented in this file.
 
+## [0.4.2] - unreleased
+
+### Fixed
+
+- **A forked process could hang in its first call of 32 MiB or more**, if another thread of its parent was making such a call at the
+  moment of the fork (as with `multiprocessing` and data loaders that fork while data is made). The child inherited the lock of the
+  thread pool, locked for ever by a thread that it does not have. Every process now has a lock of its own. In a test that forks
+  while other threads make large calls, 51 of 2,278 children hung before, and none of 8,655 now. Test: `tests/test_fork_lock.rs`.
+
 ## [0.4.1] - 2026-12-30
 
 Documentation only; the code is that of 0.4.0.

@@ -8,6 +8,7 @@
 
 use rand::RngCore;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -1113,13 +1114,40 @@ struct OwnPool {
     threads: usize,
     /// Processes that use the library, this one included
     processes: usize,
-    process: u32,
     checked: Instant,
     /// So many threads could not be had, then.
     refused: Option<(usize, Instant)>,
 }
 
-static GLOBAL_POOL: Mutex<Option<OwnPool>> = Mutex::new(None);
+/// The pool of one process, and the lock for it. A forked process has a copy of its parent's, perhaps locked by a thread that it does
+/// not have. It must not even look at that lock, so it makes itself another one.
+struct PoolOfProcess {
+    process: u32,
+    pool: Mutex<Option<OwnPool>>,
+}
+
+/// Never freed: other threads may use it, and to drop an inherited pool would talk to threads that this process does not have.
+static GLOBAL_POOL: AtomicPtr<PoolOfProcess> = AtomicPtr::new(std::ptr::null_mut());
+
+fn pool_of_this_process() -> &'static PoolOfProcess {
+    let process = std::process::id();
+    loop {
+        let known = GLOBAL_POOL.load(Ordering::Acquire);
+        // SAFETY: null, or from the `Box` below, which nobody frees or changes once it is here.
+        if let Some(known) = unsafe { known.as_ref() }.filter(|known| known.process == process) {
+            return known;
+        }
+        let ours = Box::into_raw(Box::new(PoolOfProcess {
+            process,
+            pool: Mutex::new(None),
+        }));
+        let won = GLOBAL_POOL.compare_exchange(known, ours, Ordering::AcqRel, Ordering::Acquire);
+        if won.is_err() {
+            // SAFETY: another thread was faster, and nobody has seen ours.
+            drop(unsafe { Box::from_raw(ours) });
+        }
+    }
+}
 
 /// Return a reference-counted handle to the process-global Rayon thread pool.
 ///
@@ -1127,8 +1155,8 @@ static GLOBAL_POOL: Mutex<Option<OwnPool>> = Mutex::new(None);
 /// come and go, so they are counted again every POOL_RECHECK, and another number of threads means another pool. Whoever still
 /// has the old one can finish with it.
 ///
-/// A process that was forked from one with a pool has none of its threads, and gets a pool of its own. (Not covered: a fork in the
-/// very moment in which another thread is in this function.)
+/// A process that was forked from one with a pool has none of its threads, and gets a pool of its own, whatever the other threads of
+/// its parent were doing at the time.
 pub fn global_pool() -> Arc<rayon::ThreadPool> {
     own_pool().0
 }
@@ -1136,12 +1164,10 @@ pub fn global_pool() -> Arc<rayon::ThreadPool> {
 /// The pool, and the number of processes that use the library.
 fn own_pool() -> (Arc<rayon::ThreadPool>, usize) {
     let dir = pid_dir();
-    let mut current = GLOBAL_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let process = std::process::id();
-    if current.as_ref().is_some_and(|own| own.process != process) {
-        // Not dropped: that would talk to threads that this process does not have.
-        std::mem::forget(current.take());
-    }
+    let mut current = pool_of_this_process()
+        .pool
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(own) = current.as_mut() {
         let recent = own.checked.elapsed() < POOL_RECHECK;
         if !recent {
@@ -1183,7 +1209,6 @@ fn own_pool() -> (Arc<rayon::ThreadPool>, usize) {
         pool: Arc::clone(&pool),
         threads,
         processes,
-        process,
         checked: Instant::now(),
         refused: None,
     });

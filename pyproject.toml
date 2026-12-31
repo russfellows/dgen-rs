@@ -1,6 +1,6 @@
 [project]
 name = "dgen-py"
-version = "0.4.1"
+version = "0.4.2"
 description = "Fast random data for Python and Rust, with configurable deduplication and compression ratios, NUMA support and zero-copy buffers"
 readme = "README.md"
 requires-python = ">=3.11"

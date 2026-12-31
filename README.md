@@ -2,11 +2,11 @@
 
 **Fast random data for Python and Rust: 6 to 10× as fast as NumPy on one CPU, and about 3× best against best. Zero-copy, with configurable deduplication and compression ratios**
 
-[![Version](https://img.shields.io/badge/version-0.4.1-blue)](https://pypi.org/project/dgen-py/)
+[![Version](https://img.shields.io/badge/version-0.4.2-blue)](https://pypi.org/project/dgen-py/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/russfellows/dgen-rs/blob/master/LICENSE)
 [![PyPI](https://img.shields.io/pypi/v/dgen-py)](https://pypi.org/project/dgen-py/)
 [![Python Version](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org)
-[![Tests](https://img.shields.io/badge/tests-108%20passing-success)](https://github.com/russfellows/dgen-rs)
+[![Tests](https://img.shields.io/badge/tests-109%20passing-success)](https://github.com/russfellows/dgen-rs)
 
 ## Features
 
